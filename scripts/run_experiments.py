@@ -2174,10 +2174,21 @@ def _save_incremental_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     replay_payload = None
     if replay is not None:
-        replay_payload = {
-            "stats": _cpu_tree(replay.stats),
-            "class_weights": replay.get_class_weights(),
-        }
+        if isinstance(replay, DatasetReplay) and replay.max_per_class is None:
+            replay_payload = {
+                "storage": "datamodule",
+                "classes": replay.available_classes(),
+                "counts": {
+                    int(cls): int(stats.get("count", 0))
+                    for cls, stats in replay.stats.items()
+                },
+                "class_weights": replay.get_class_weights(),
+            }
+        else:
+            replay_payload = {
+                "stats": _cpu_tree(replay.stats),
+                "class_weights": replay.get_class_weights(),
+            }
     payload = {
         "format_version": 1,
         "state_dict": _cpu_tree(model.state_dict()),
@@ -2721,18 +2732,43 @@ def run(cfg: DictConfig) -> None:
                     f"configured mode {replay_mode!r}."
                 )
             replay_payload = resume_payload.get("replay") or {}
-            replay.stats = _cpu_tree(replay_payload.get("stats", {}))
-            if isinstance(replay, IntrinsicReplay):
-                replay.stats = {
-                    int(cls): _cpu_tree(stats)
+            if isinstance(replay, DatasetReplay) and replay_payload.get("storage") == "datamodule":
+                classes = [int(c) for c in replay_payload.get("classes", [])]
+                _bootstrap_replay(
+                    replay,
+                    dm,
+                    classes,
+                    batch_size=min(cfg.replay.stats_batch_size, cfg.data.batch_size),
+                    num_workers=cfg.data.num_workers,
+                    reset_stats=True,
+                )
+                expected_counts = {
+                    int(cls): int(cnt)
+                    for cls, cnt in (replay_payload.get("counts") or {}).items()
+                }
+                actual_counts = {
+                    int(cls): int(stats.get("count", 0))
                     for cls, stats in replay.stats.items()
                 }
-                for stats in replay.stats.values():
-                    for key, value in list(stats.items()):
-                        if torch.is_tensor(value):
-                            stats[key] = value.to(device)
-                replay.sync_encoder_latent_dim()
-            replay.set_class_weights(replay_payload.get("class_weights", {}))
+                if actual_counts != expected_counts:
+                    raise ValueError(
+                        "Reconstructed DatasetReplay counts "
+                        f"{actual_counts} do not match checkpoint counts {expected_counts}."
+                    )
+                replay.set_class_weights(replay_payload.get("class_weights", {}))
+            else:
+                replay.stats = _cpu_tree(replay_payload.get("stats", {}))
+                if isinstance(replay, IntrinsicReplay):
+                    replay.stats = {
+                        int(cls): _cpu_tree(stats)
+                        for cls, stats in replay.stats.items()
+                    }
+                    for stats in replay.stats.values():
+                        for key, value in list(stats.items()):
+                            if torch.is_tensor(value):
+                                stats[key] = value.to(device)
+                    replay.sync_encoder_latent_dim()
+                replay.set_class_weights(replay_payload.get("class_weights", {}))
         else:
             _bootstrap_replay(
                 replay,

@@ -441,3 +441,122 @@ def test_intrinsic_replay_step_diagnostics_and_paper_runner_logs(
         int(r["replay_class"]) in {1, 7} and int(r["generated_count"]) > 0
         for r in step3_rows
     )
+
+
+def test_paired_dataset_oracle_preserves_replay_state_and_rejects_disabled_source(
+    tmp_path: Path, patched_mnist
+):
+    import yaml
+
+    out_dir = tmp_path / "dataset_oracle_campaign"
+    cfg_path = tmp_path / "mini_dataset_oracle.yaml"
+    cfg_data = {
+        "description": "Mini dataset-oracle paired test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {
+            "run_name_prefix": "mini_do",
+            "tracking_uri": f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}",
+        },
+        "runs": [
+            {
+                "name": "ndl_dataset_oracle",
+                "description": "Mini NDL + dataset replay",
+                "overrides": [
+                    "data=mnist",
+                    "data.validation_fraction=0.25",
+                    "data.split_seed=20260819",
+                    "data.test_during_training=false",
+                    "experiment=mnist_incremental",
+                    "experiment.base_classes=[1,7]",
+                    "experiment.incremental_classes=[0]",
+                    "experiment.incremental_train_limit_per_class=8",
+                    "experiment.regime=ndl_ir",
+                    "experiment.threshold.percentile=0.01",
+                    "replay.enabled=true",
+                    "replay.mode=dataset",
+                    "training.pretrain_epochs=1",
+                    "neurogenesis.plasticity_epochs=2",
+                    "neurogenesis.stability_epochs=2",
+                    "neurogenesis.next_layer_epochs=2",
+                    "neurogenesis.max_nodes=[2,2,2,2]",
+                    "neurogenesis.thresholds=null",
+                    "neurogenesis.objective_mode=paper_level_ae",
+                    "neurogenesis.next_layer_optimization=paper_columns",
+                    "neurogenesis.early_stop=null",
+                    "neurogenesis.unresolved_outlier_action=record",
+                    "logging.mlflow.enabled=false",
+                ],
+            },
+            {
+                "name": "cl_dataset_oracle",
+                "description": "Mini CL + dataset replay",
+                "control_size_from": "ndl_dataset_oracle",
+                "overrides": [
+                    "data=mnist",
+                    "data.validation_fraction=0.25",
+                    "data.split_seed=20260819",
+                    "data.test_during_training=false",
+                    "experiment=mnist_incremental",
+                    "experiment.base_classes=[1,7]",
+                    "experiment.incremental_classes=[0]",
+                    "experiment.incremental_train_limit_per_class=8",
+                    "experiment.regime=cl_ir",
+                    "replay.enabled=true",
+                    "replay.mode=dataset",
+                    "training.pretrain_epochs=1",
+                    "training.incremental_epochs=1",
+                    "logging.mlflow.enabled=false",
+                ],
+            },
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    summary_root = run_from_config(cfg_path, output_dir=out_dir, resume=False)
+    assert summary_root == out_dir.resolve()
+
+    for run_id in ("ndl_dataset_oracle_seed_100", "cl_dataset_oracle_seed_100"):
+        run_dir = out_dir / run_id
+        manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+        assert manifest["replay"]["enabled"] is True
+        assert manifest["replay"]["mode"] == "dataset"
+
+        ckpt = torch.load(run_dir / "checkpoints" / "final.pt", map_location="cpu", weights_only=True)
+        replay_payload = ckpt["replay"]
+        assert isinstance(replay_payload, dict)
+        assert replay_payload["storage"] == "datamodule"
+        assert replay_payload["classes"] == [0, 1, 7]
+        assert all(int(v) > 0 for v in replay_payload["counts"].values())
+
+        with (run_dir / "replay_diagnostics.csv").open(encoding="utf-8", newline="") as fh:
+            rep_rows = list(csv.DictReader(fh))
+        step3_classes = {int(r["replay_class"]) for r in rep_rows if int(r["step"]) == 3}
+        assert step3_classes == {0, 1, 7}
+
+    ndl_manifest = json.loads(
+        (out_dir / "ndl_dataset_oracle_seed_100" / "run_manifest.json").read_text(encoding="utf-8")
+    )
+    from scripts.run_experiments import (
+        _apply_control_model_overrides,
+        _apply_experiment_model_overrides,
+    )
+
+    cl_cfg = _compose_cfg(
+        [
+            *cfg_data["runs"][1]["overrides"],
+            f"experiment.control_hidden_sizes=[{','.join(str(w) for w in ndl_manifest['final_widths'])}]",
+            "seed=100",
+        ]
+    )
+    _apply_experiment_model_overrides(cl_cfg)
+    _apply_control_model_overrides(cl_cfg)
+    bad_source = {**ndl_manifest, "replay": {"enabled": False, "mode": "none"}}
+    with pytest.raises(ValueError, match="replay mode 'dataset' does not match source NDL replay mode 'none'"):
+        assert_paired_capacity_parity(
+            cl_cfg=cl_cfg,
+            source_manifest=bad_source,
+            run_name="cl_dataset_oracle",
+        )

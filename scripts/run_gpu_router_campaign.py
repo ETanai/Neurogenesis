@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from gpu_router.worker.context import TrialContext
 
 DEFAULT_CONFIG = "config/paper/mnist_smoke.yaml"
-ARCHIVE_NAME = "campaign.tar"
+ARCHIVE_NAME = "campaign.tar.gz"
 CHECKPOINT_ARTIFACT = f"checkpoints/campaign/{ARCHIVE_NAME}"
 
 
@@ -68,7 +68,7 @@ def _validation_metrics(
 
 
 def _pack_campaign(campaign: Path, archive_path: Path) -> None:
-    with tarfile.open(archive_path, "w") as archive:
+    with tarfile.open(archive_path, "w:gz", compresslevel=3) as archive:
         for path in sorted(campaign.iterdir()):
             archive.add(path, arcname=path.name)
 

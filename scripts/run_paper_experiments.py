@@ -76,7 +76,7 @@ PAPER_EXPERIMENTS: tuple[PaperExperiment, ...] = (
             "data=sd19",
             "experiment=sd19_incremental",
             "model.hidden_sizes=[1000,500,250,50]",
-            "experiment.regime=ndl",
+            "experiment.regime=ndl_ir",
             "replay.enabled=true",
             "replay.mode=dataset",
         ),

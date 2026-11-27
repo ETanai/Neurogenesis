@@ -27,7 +27,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from models.ng_autoencoder import NGAutoEncoder
 from scripts.plot_paper_results import plot_figure4_panels, plot_from_config
-from scripts.run_experiments import run
+from scripts.run_experiments import _resolve_regime, run
 from utils.replication_artifacts import (
     sha256_file,
     update_campaign_manifest,
@@ -68,53 +68,54 @@ def _ensure_runs(runs: Iterable[dict]) -> list[dict]:
     return run_list
 
 
+def _require_unresolved_error(cfg, *, run_name: str, allow_unresolved_record: bool) -> None:
+    allowed_actions = {"error", "record"} if allow_unresolved_record else {"error"}
+    action_spec = f" in {sorted(allowed_actions)}" if allow_unresolved_record else "=error"
+    unresolved_action = str(
+        cfg.neurogenesis.get("unresolved_outlier_action", "record")
+    ).lower()
+    if unresolved_action not in allowed_actions:
+        raise ValueError(
+            f"Paper NDL run '{run_name}' must set "
+            f"neurogenesis.unresolved_outlier_action{action_spec} so exhausted "
+            "capacity with unresolved outliers cannot pass silently."
+        )
+
+
 def _validate_paper_run(cfg, *, run_name: str, allow_unresolved_record: bool = False) -> None:
     """Reject paper runs whose resolved replay behavior contradicts their regime."""
     regime = str(cfg.experiment.get("regime", "")).lower()
-    allowed_actions = {"error", "record"} if allow_unresolved_record else {"error"}
-    action_spec = f" in {sorted(allowed_actions)}" if allow_unresolved_record else "=error"
     if regime == "ndl":
-        unresolved_action = str(
-            cfg.neurogenesis.get("unresolved_outlier_action", "record")
-        ).lower()
-        if unresolved_action not in allowed_actions:
-            raise ValueError(
-                f"Paper NDL run '{run_name}' must set "
-                f"neurogenesis.unresolved_outlier_action{action_spec} so exhausted "
-                "capacity with unresolved outliers cannot pass silently."
-            )
+        _require_unresolved_error(
+            cfg, run_name=run_name, allow_unresolved_record=allow_unresolved_record
+        )
+    if regime in {"cl", "ndl"} and bool(cfg.replay.get("enabled", False)):
+        raise ValueError(f"Paper run '{run_name}' enables replay in no-replay regime {regime!r}.")
     if regime not in {"cl_ir", "ndl_ir"}:
         return
     if not bool(cfg.replay.get("enabled", False)):
         raise ValueError(f"Paper IR run '{run_name}' resolves with replay disabled.")
     replay_mode = str(cfg.replay.get("mode", "")).lower()
     if replay_mode == "dataset":
-        if "dataset" in run_name.lower() or "oracle" in run_name.lower() or "clean" in run_name.lower():
-            return
+        if not ("dataset" in run_name.lower() or "oracle" in run_name.lower() or "clean" in run_name.lower()):
+            raise ValueError(
+                f"Paper IR run '{run_name}' resolves to replay.mode={replay_mode!r}; "
+                "use replay.mode=intrinsic or label it as a dataset-replay control."
+            )
+    elif replay_mode != "intrinsic":
         raise ValueError(
             f"Paper IR run '{run_name}' resolves to replay.mode={replay_mode!r}; "
             "use replay.mode=intrinsic or label it as a dataset-replay control."
         )
-    if replay_mode != "intrinsic":
-        raise ValueError(
-            f"Paper IR run '{run_name}' resolves to replay.mode={replay_mode!r}; "
-            "use replay.mode=intrinsic or label it as a dataset-replay control."
-        )
-    if not bool(cfg.replay.get("reuse_previous_stats", False)):
+    elif not bool(cfg.replay.get("reuse_previous_stats", False)):
         raise ValueError(
             f"Paper IR run '{run_name}' must set replay.reuse_previous_stats=true "
             "so old original samples are not revisited."
         )
     if regime == "ndl_ir":
-        unresolved_action = str(
-            cfg.neurogenesis.get("unresolved_outlier_action", "record")
-        ).lower()
-        if unresolved_action not in allowed_actions:
-            raise ValueError(
-                f"Paper NDL run '{run_name}' must set "
-                f"neurogenesis.unresolved_outlier_action{action_spec} so exhausted "
-                "capacity with unresolved outliers cannot pass silently."
-            )
+        _require_unresolved_error(
+            cfg, run_name=run_name, allow_unresolved_record=allow_unresolved_record
+        )
 
 
 def assert_paired_capacity_parity(
@@ -172,7 +173,8 @@ def assert_paired_capacity_parity(
             f"Paired CL control '{run_name}' class order {cl_order} does not match "
             f"source NDL class order {source_order}."
         )
-    cl_replay_enabled = bool(cl_cfg.replay.get("enabled", False))
+    _, cl_regime_replay = _resolve_regime(cl_cfg)
+    cl_replay_enabled = cl_regime_replay and bool(cl_cfg.replay.get("enabled", True))
     cl_replay_mode = str(cl_cfg.replay.get("mode", "none")).lower() if cl_replay_enabled else "none"
     source_replay = source_manifest["replay"]
     if not isinstance(source_replay, Mapping) or "enabled" not in source_replay or "mode" not in source_replay:

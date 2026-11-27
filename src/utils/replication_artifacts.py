@@ -940,7 +940,7 @@ def write_run_artifacts(
     final_widths = [int(w) for w in model.hidden_sizes] if model is not None else list(cfg.model.hidden_sizes)
     param_count = int(sum(p.numel() for p in model.parameters())) if model is not None else 0
 
-    replay_enabled = bool(cfg.replay.get("enabled", False))
+    replay_enabled = (result or {}).get("replay") is not None
     replay_mode = str(cfg.replay.get("mode", "none")).lower() if replay_enabled else "none"
     old_data_isolated = (not replay_enabled) or (
         replay_mode == "intrinsic" and bool(cfg.replay.get("reuse_previous_stats", False))

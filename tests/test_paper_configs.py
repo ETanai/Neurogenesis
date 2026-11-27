@@ -38,7 +38,7 @@ def test_dataset_replay_control_is_preserved():
 
     _validate_paper_run(cfg, run_name=run_name)
 
-    assert cfg.experiment.regime == "ndl"
+    assert cfg.experiment.regime == "ndl_ir"
     assert cfg.replay.enabled is True
     assert cfg.replay.mode == "dataset"
 
@@ -186,3 +186,37 @@ def test_paper_validator_rejects_silent_unresolved_outliers():
 
     with pytest.raises(ValueError, match="unresolved_outlier_action=error"):
         _validate_paper_run(cfg, run_name="silent_ndl")
+
+
+@pytest.mark.parametrize("regime", ["ndl", "cl"])
+def test_paper_validator_rejects_replay_enabled_in_no_replay_regime(regime):
+    cfg = _compose_cfg(
+        [
+            "data=mnist",
+            "experiment=mnist_incremental",
+            f"experiment.regime={regime}",
+            "replay.enabled=true",
+            "replay.mode=dataset",
+            "neurogenesis.unresolved_outlier_action=error",
+        ]
+    )
+
+    with pytest.raises(ValueError, match="no-replay regime"):
+        _validate_paper_run(cfg, run_name="contradictory_dataset_oracle")
+
+
+@pytest.mark.parametrize("filename", ["mnist_smoke.yaml", "mnist_confirmation.yaml"])
+def test_mnist_paper_configs_dataset_oracle_uses_replay_regimes(filename):
+    data = OmegaConf.to_container(OmegaConf.load(PAPER_DIR / filename), resolve=True)
+    allow_record = bool(data.get("allow_unresolved_record", False))
+    runs = dict(_resolved_runs(filename))
+
+    for run_name, cfg in runs.items():
+        _validate_paper_run(cfg, run_name=run_name, allow_unresolved_record=allow_record)
+
+    assert runs["ndl_dataset_oracle"].experiment.regime == "ndl_ir"
+    assert runs["ndl_dataset_oracle"].replay.enabled is True
+    assert runs["ndl_dataset_oracle"].replay.mode == "dataset"
+    assert runs["cl_dataset_oracle"].experiment.regime == "cl_ir"
+    assert runs["cl_dataset_oracle"].replay.enabled is True
+    assert runs["cl_dataset_oracle"].replay.mode == "dataset"

@@ -21,7 +21,7 @@ runs:
       - data.split_seed=20260819
       - data.test_during_training=false
       - experiment=mnist_incremental
-      - experiment.regime=ndl
+      - experiment.regime=ndl_ir
       - replay.enabled=true
       - replay.mode=dataset
       - neurogenesis.thresholds=null

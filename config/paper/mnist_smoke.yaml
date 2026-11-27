@@ -24,7 +24,7 @@ runs:
       - experiment.base_classes=[1,7]
       - experiment.incremental_classes=[0]
       - experiment.incremental_train_limit_per_class=16
-      - experiment.regime=ndl
+      - experiment.regime=ndl_ir
       - replay.enabled=true
       - replay.mode=dataset
       - training.pretrain_epochs=1
