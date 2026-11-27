@@ -2537,6 +2537,7 @@ def run(cfg: DictConfig) -> None:
         "threshold_wall_seconds": 0.0,
         "replay_refresh_wall_seconds": 0.0,
         "eval_wall_seconds": 0.0,
+        "incremental_training_wall_seconds": 0.0,
     }
     if resume_payload is not None:
         training_stats.update(resume_payload.get("training_stats", {}))
@@ -3028,7 +3029,9 @@ def run(cfg: DictConfig) -> None:
             if eval_sample is not None:
                 eval_images, _, _, _ = _unpack_visual_batch(eval_sample)
                 trainer.set_recon_eval_batch(eval_images)
+        training_started = time.perf_counter()
         trainer.learn_class(class_id, loader)
+        training_stats["incremental_training_wall_seconds"] += time.perf_counter() - training_started
         logger.log_metrics(
             {"timing/learn_class_sec": time.perf_counter() - t_learn0}, step=len(learned) + 1
         )

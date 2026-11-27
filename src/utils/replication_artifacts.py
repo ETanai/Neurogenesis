@@ -11,6 +11,7 @@ import csv
 import datetime as _dt
 import hashlib
 import json
+import os
 import platform
 import resource
 import subprocess
@@ -148,6 +149,19 @@ def git_info(repo_root: Path | None = None) -> dict[str, Any]:
     except Exception:
         pass
     return {"git_commit": commit, "git_dirty": dirty}
+
+
+def restore_dataset_location(data_cfg: DictConfig) -> None:
+    """Repoint an archived config to the dataset cache on the current machine."""
+    env_var = {"mnist": "MNIST_DATA_DIR", "sd19": "SD19_DATA_DIR"}.get(data_cfg.name)
+    if env_var and (location := os.environ.get(env_var)):
+        data_cfg.data_dir = location
+
+
+def _run_relative_path(path: str | Path, run_dir: Path) -> str:
+    resolved = Path(path).resolve()
+    root = run_dir.resolve()
+    return resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else str(path)
 
 
 def collect_environment_info() -> dict[str, Any]:
@@ -529,7 +543,7 @@ def build_qualitative_manifest_rows(
                         "foreground_mse": fg_mse,
                         "input_path": f"val/class_{cls}/index_{source_index}",
                         "output_path": rel_out,
-                        "checkpoint_path": str(final_ckpt),
+                        "checkpoint_path": _run_relative_path(final_ckpt, run_dir) if final_ckpt else "",
                         "checkpoint_sha256": ckpt_hash,
                         "config_sha256": config_sha256,
                         "git_commit": git_commit,
@@ -605,8 +619,12 @@ def render_matched_qualitative_grid(
     # Use reference run config to build deterministic validation split & sample columns
     ref_dir = row_specs[0][2]
     ref_cfg = OmegaConf.load(ref_dir / "resolved_config.yaml")
+    restore_dataset_location(ref_cfg.data)
     ref_manifest = json.loads((ref_dir / "run_manifest.json").read_text(encoding="utf-8"))
     dm = _instantiate_datamodule(ref_cfg.data, ref_cfg.model)
+    recorded_splits = (ref_manifest.get("dataset_manifest") or {}).get("split_sha256")
+    if recorded_splits and dm.dataset_manifest()["split_sha256"] != recorded_splits:
+        raise ValueError("Qualitative grid dataset splits differ from the archived run")
 
     class_order = [int(c) for c in ref_manifest.get("class_order", [])]
     if not class_order:
@@ -894,6 +912,7 @@ def write_run_artifacts(
         "seed": int(seed),
         "wall_seconds": float(elapsed_seconds),
         "pretrain_wall_seconds": float(training_stats.get("pretrain_wall_seconds", 0.0)),
+        "incremental_training_wall_seconds": float(training_stats.get("incremental_training_wall_seconds", 0.0)),
         "threshold_wall_seconds": float(training_stats.get("threshold_wall_seconds", 0.0)),
         "plasticity_wall_seconds": float(training_stats.get("plasticity_wall_seconds", 0.0)),
         "stability_wall_seconds": float(training_stats.get("stability_wall_seconds", 0.0)),
@@ -960,7 +979,7 @@ def write_run_artifacts(
         "elapsed_seconds": float(elapsed_seconds),
         "git_commit": git["git_commit"],
         "git_dirty": git["git_dirty"],
-        "resolved_config_path": str(config_path),
+        "resolved_config_path": config_path.name,
         "config_sha256": config_sha,
         "environment": env_info,
         "dataset_manifest": dataset_manifest,
@@ -970,7 +989,7 @@ def write_run_artifacts(
         "training_stats": training_stats,
         "threshold_history": threshold_history,
         "checkpoints": {
-            "paths": checkpoint_paths,
+            "paths": {key: _run_relative_path(path, run_dir) for key, path in checkpoint_paths.items()},
             "sha256": checkpoint_hashes,
         },
         "replay": {
@@ -1001,7 +1020,7 @@ def update_campaign_manifest(
     payload = {
         "schema_version": 1,
         "campaign_id": campaign_id,
-        "config_path": str(config_path),
+        "config_path": _run_relative_path(config_path, campaign_dir),
         "config_sha256": sha256_file(config_path),
         "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
         **(git_info() if source_git is None else source_git),

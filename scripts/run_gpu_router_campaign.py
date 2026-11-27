@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import logging
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -24,36 +25,46 @@ ARCHIVE_NAME = "campaign.tar"
 CHECKPOINT_ARTIFACT = f"checkpoints/campaign/{ARCHIVE_NAME}"
 
 
-def _validation_metrics(run_dir: Path, manifest: Mapping[str, Any]) -> dict[str, float]:
-    result: dict[str, float] = {}
+def _validation_metrics(
+    run_dir: Path, manifest: Mapping[str, Any]
+) -> dict[int, dict[str, float]]:
+    by_step: dict[int, dict[str, float]] = {}
     final_step = len(manifest["class_order"])
     depth = len(manifest["final_widths"]) - 1
     with (run_dir / "evaluation_trajectory.csv").open(newline="", encoding="utf-8") as source:
         for row in csv.DictReader(source):
             if (
                 row["split"] == "val"
-                and int(row["step"]) == final_step
                 and int(row["depth"]) == depth
-                and row["learned_status"] == "learned"
-                and int(row["evaluated_class"]) in manifest["class_order"]
+                and row["learned_status"] in {"learned", "unlearned"}
             ):
-                result[f"validation/class_{row['evaluated_class']}/mse"] = float(row["mean_mse"])
-    if len(result) != final_step:
+                metrics = by_step.setdefault(int(row["step"]), {})
+                status = row["learned_status"]
+                label = f"validation/{status}/class_{row['evaluated_class']}"
+                metrics[f"{label}/mse"] = float(row["mean_mse"])
+                if row["foreground_mse"]:
+                    metrics[f"{label}/foreground_mse"] = float(row["foreground_mse"])
+    final = by_step.get(final_step, {})
+    final_class_mses = [
+        val for key, val in final.items()
+        if key.startswith("validation/learned/") and key.endswith("/mse")
+    ]
+    if len(final_class_mses) != final_step:
         raise ValueError(f"{manifest['run_id']} lacks a final validation MSE for each class")
-    result["validation/macro_mse"] = mean(result.values())
-    result["architecture/parameter_count"] = float(manifest["parameter_count"])
+    final["validation/macro_mse"] = mean(final_class_mses)
+    final["architecture/parameter_count"] = float(manifest["parameter_count"])
     for index, width in enumerate(manifest["final_widths"], start=1):
-        result[f"architecture/width_{index}"] = float(width)
+        final[f"architecture/width_{index}"] = float(width)
     with (run_dir / "resource_metrics.json").open(encoding="utf-8") as source:
         resources = json.load(source)
-    result.update(
+    final.update(
         {
             f"resources/{name}": float(value)
             for name, value in resources.items()
             if isinstance(value, (int, float)) and name != "seed"
         }
     )
-    return result
+    return by_step
 
 
 def _pack_campaign(campaign: Path, archive_path: Path) -> None:
@@ -76,12 +87,13 @@ def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> 
 
         def report_run(run_dir: Path, manifest: Mapping[str, Any]) -> None:
             condition = manifest["condition"]
-            metrics = _validation_metrics(run_dir, manifest)
-            ctx.report(
-                step=len(scores),
-                metrics={f"{condition}/{name}": value for name, value in metrics.items()},
-            )
-            scores.append(metrics["validation/macro_mse"])
+            by_step = _validation_metrics(run_dir, manifest)
+            for step, metrics in sorted(by_step.items()):
+                ctx.report(
+                    step=step,
+                    metrics={f"{condition}/{name}": value for name, value in metrics.items()},
+                )
+            scores.append(by_step[len(manifest["class_order"])]["validation/macro_mse"])
             for name in (
                 "evaluation_trajectory.csv",
                 "growth_trajectory.csv",
@@ -202,10 +214,11 @@ def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Pat
                 run_id = record["run_id"]
                 (shard / run_id).rename(merged / run_id)
             Path(archive_path).unlink()
+        shutil.copy2(config_path, merged / "campaign_config.yaml")
         update_campaign_manifest(
             campaign_dir=merged,
             campaign_id=campaign.name,
-            config_path=config_path,
+            config_path=merged / "campaign_config.yaml",
             run_manifests=manifests,
             source_git={"git_commit": metadata["commit"], "git_dirty": False},
         )
@@ -250,10 +263,11 @@ def submit(args: argparse.Namespace) -> Path:
     if spec.seed.strategy != "sequential":
         raise ValueError("GPU Router campaigns require a reproducible sequential seed list")
     seeds = _generate_seeds(spec.repetitions, dict(spec.seed))
-    if args.seed is not None:
-        if args.seed not in seeds:
-            raise ValueError(f"Seed {args.seed} is absent from {config_path}")
-        seeds = [args.seed]
+    if args.seeds is not None:
+        requested = set(args.seeds)
+        if not requested <= set(seeds):
+            raise ValueError(f"Seeds {sorted(requested - set(seeds))} are absent from {config_path}")
+        seeds = [seed for seed in seeds if seed in requested]
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
     workers = min(args.workers, len(seeds))
     cloud = args.provider == "vastai"
@@ -347,7 +361,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--provider", choices=("local", "vastai"), default="local")
     parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--seed", type=int)
+    parser.add_argument("--seeds", type=int, nargs="+", help="Run a subset of the frozen seed list")
     parser.add_argument("--mnist-root", type=Path, default=REPO_ROOT / "data" / "MNIST")
     parser.add_argument("--cpu-threads", type=int, default=2)
     parser.add_argument("--ssh-key", type=Path, default=Path("~/.ssh/vastai_ed25519"))

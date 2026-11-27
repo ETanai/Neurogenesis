@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import statistics
@@ -176,6 +177,9 @@ def _export_from_campaign(campaign_dir: Path, output_dir: Path) -> None:
         rec_sha = ((rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
         if not final_ckpt.is_file() or not rec_sha:
             raise ValueError(f"Run {run_id} is missing verified checkpoints/final.pt hash.")
+        with final_ckpt.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != rec_sha:
+                raise ValueError(f"Final checkpoint SHA-256 mismatch for {run_id}")
 
         eval_csv_path = run_dir / "evaluation_trajectory.csv"
         if not eval_csv_path.is_file():

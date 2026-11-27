@@ -31,7 +31,7 @@ from scripts.run_experiments import (
     _foreground_reconstruction_mse,
     _instantiate_datamodule,
 )
-from utils.replication_artifacts import sha256_file
+from utils.replication_artifacts import restore_dataset_location, sha256_file
 
 
 FINAL_TEST_FIELDS = [
@@ -69,6 +69,7 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
         )
 
     cfg = OmegaConf.load(config_path)
+    restore_dataset_location(cfg.data)
     payload = torch.load(final_ckpt, map_location="cpu", weights_only=True)
 
     stored_widths = [int(w) for w in payload.get("hidden_sizes", [])]
