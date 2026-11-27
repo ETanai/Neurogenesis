@@ -8,11 +8,19 @@ import json
 import logging
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any, Mapping
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+SRC_ROOT = ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
 
 from scripts.run_paper_config import REPO_ROOT, _generate_seeds, run_from_config
 from utils.replication_artifacts import sha256_file, update_campaign_manifest
