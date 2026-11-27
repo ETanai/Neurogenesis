@@ -156,6 +156,11 @@ def restore_dataset_location(data_cfg: DictConfig) -> None:
     env_var = {"mnist": "MNIST_DATA_DIR", "sd19": "SD19_DATA_DIR"}.get(data_cfg.name)
     if env_var and (location := os.environ.get(env_var)):
         data_cfg.data_dir = location
+        return
+    if data_cfg.name == "mnist" and not Path(str(data_cfg.data_dir)).exists():
+        default_dir = Path(__file__).resolve().parents[2] / "data" / "MNIST"
+        if (default_dir / "MNIST" / "raw").is_dir():
+            data_cfg.data_dir = str(default_dir)
 
 
 def _run_relative_path(path: str | Path, run_dir: Path) -> str:

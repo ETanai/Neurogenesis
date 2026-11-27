@@ -178,6 +178,25 @@ def _verify_shard(
     return run_manifests
 
 
+def _find_campaign_archive(client: Any, run_id: str) -> str:
+    """Resolve the staged campaign archive path under ``checkpoints/campaign``."""
+    stage_path = CHECKPOINT_ARTIFACT.rsplit("/", 1)[0]
+    matches = [
+        item.path
+        for item in client.list_artifacts(run_id, path=stage_path)
+        if not getattr(item, "is_dir", False)
+        and (
+            item.path.rsplit("/", 1)[-1] == ARCHIVE_NAME
+            or item.path.rsplit("/", 1)[-1].endswith(f"_{ARCHIVE_NAME}")
+        )
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected one {ARCHIVE_NAME} under {stage_path} for run {run_id}, found {matches}"
+        )
+    return matches[0]
+
+
 def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Path:
     from mlflow import MlflowClient
 
@@ -207,8 +226,9 @@ def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Pat
         for seed in metadata["seeds"]:
             download = scratch / "download"
             download.mkdir(exist_ok=True)
+            archive_artifact = _find_campaign_archive(client, completed[seed])
             archive_path = client.download_artifacts(
-                completed[seed], CHECKPOINT_ARTIFACT, dst_path=str(download)
+                completed[seed], archive_artifact, dst_path=str(download)
             )
             shard = scratch / f"seed_{seed}"
             shard.mkdir()

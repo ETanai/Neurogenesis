@@ -8,6 +8,7 @@ from copy import deepcopy
 import inspect
 import io
 import math
+import os
 import random
 import tempfile
 import time
@@ -3216,11 +3217,15 @@ def run(cfg: DictConfig) -> None:
                     threshold_history=threshold_history,
                 )
                 checkpoint_paths[f"step_{len(learned):02d}"] = str(saved_step)
-                # Also write step_XX.pt alias atomically for uniform contract
+                # Also write step_XX.pt alias atomically (hardlinked when supported to avoid tar bloat)
                 alias_ckpt = checkpoint_dir / f"step_{len(learned):02d}.pt"
                 if alias_ckpt != saved_step:
                     alias_tmp = alias_ckpt.with_name(alias_ckpt.name + ".tmp")
-                    alias_tmp.write_bytes(saved_step.read_bytes())
+                    alias_tmp.unlink(missing_ok=True)
+                    try:
+                        os.link(saved_step, alias_tmp)
+                    except OSError:
+                        alias_tmp.write_bytes(saved_step.read_bytes())
                     alias_tmp.replace(alias_ckpt)
 
     if hasattr(trainer, "phase_metrics"):
