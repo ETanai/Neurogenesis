@@ -76,8 +76,11 @@ def _pack_campaign(campaign: Path, archive_path: Path) -> None:
 def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> float:
     """GPU Router objective. Keep each adaptive model and its fixed controls together."""
     del shared_state
-    if params["require_cuda"] and not ctx.device.startswith("cuda"):
-        raise RuntimeError(f"GPU campaign requires CUDA, worker selected {ctx.device}")
+    if params["require_cuda"]:
+        import torch
+
+        if not ctx.device.startswith("cuda") or not torch.cuda.is_available():
+            raise RuntimeError(f"GPU campaign requires usable CUDA, worker selected {ctx.device}")
     source_git = {"git_commit": params["commit"], "git_dirty": False}
 
     with tempfile.TemporaryDirectory(dir=ctx.staging_dir) as scratch:
@@ -227,7 +230,11 @@ def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Pat
 
 
 def _export_commit(revision: str, destination: Path) -> None:
-    archive_bytes = subprocess.check_output(["git", "archive", revision], cwd=REPO_ROOT)
+    archive_bytes = subprocess.check_output(
+        ["git", "archive", revision, "--", "config", "scripts", "src", "pyproject.toml", "uv.lock",
+         "README.md"],
+        cwd=REPO_ROOT,
+    )
     bundle = destination.parent / "source.tar"
     bundle.write_bytes(archive_bytes)
     with tarfile.open(bundle) as archive:
@@ -303,7 +310,13 @@ def submit(args: argparse.Namespace) -> Path:
             else LocalProvider(max_slots=workers, workdir=source, extract_bundles=False)
         )
         resources = (
-            ResourceSpec(min_vram_gb=8, min_disk_gb=40, max_dph=args.max_dph, boot_timeout_sec=480)
+            ResourceSpec(
+                gpu=["RTX_3060", "RTX_3090", "RTX_4090", "RTX_A5000", "RTX_A6000"],
+                min_vram_gb=8,
+                min_disk_gb=40,
+                max_dph=args.max_dph,
+                boot_timeout_sec=480,
+            )
             if cloud
             else ResourceSpec(boot_timeout_sec=90)
         )
@@ -351,6 +364,7 @@ def submit(args: argparse.Namespace) -> Path:
 
         job_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         summary = pool.optimize(study, "scripts.run_gpu_router_campaign:train_seed", len(seeds), trial_params)
+        (output / "router_summary.json").write_text(summary.model_dump_json(indent=2) + "\n", encoding="utf-8")
         logging.info("GPU Router result: %s", summary)
     return collect(output, metadata, config_path)
 

@@ -28,6 +28,12 @@ def test_benchmark_uses_current_campaign_seed_and_passes_it_to_worker(tmp_path, 
         )
 
     commands = []
+    stale = output / "per_condition" / "ndl_intrinsic_replay.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(
+        json.dumps({"seed": 42, "status": "completed", "final_widths": [201, 100]}),
+        encoding="utf-8",
+    )
 
     def record_worker(command, **kwargs):
         assert kwargs["env"]["PYTHONHASHSEED"] == "101"
