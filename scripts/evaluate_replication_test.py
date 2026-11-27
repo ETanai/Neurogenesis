@@ -1,0 +1,256 @@
+"""Read-only final test evaluator for frozen replication campaign archives.
+
+Loads frozen final checkpoints (``checkpoints/final.pt``) from each completed run
+in ``--campaign <path>``, evaluates once on the sealed official test split
+(``allow_sealed_test=True``) without training or refitting replay statistics,
+and writes ``final_test_metrics.csv`` to the campaign root.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import torch
+from omegaconf import OmegaConf
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+from scripts.run_experiments import (
+    _build_model,
+    _dataloader,
+    _foreground_reconstruction_mse,
+    _instantiate_datamodule,
+)
+from utils.replication_artifacts import sha256_file
+
+
+FINAL_TEST_FIELDS = [
+    "campaign_id",
+    "run_id",
+    "condition",
+    "seed",
+    "split",
+    "evaluated_class",
+    "sample_count",
+    "macro_mse",
+    "foreground_mse",
+    "final_widths",
+    "parameter_count",
+]
+
+
+def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -> list[dict[str, Any]]:
+    manifest_path = run_dir / "run_manifest.json"
+    config_path = run_dir / "resolved_config.yaml"
+    final_ckpt = run_dir / "checkpoints" / "final.pt"
+    if not manifest_path.is_file() or not config_path.is_file() or not final_ckpt.is_file():
+        raise FileNotFoundError(f"Incomplete run directory for test evaluation: {run_dir}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("status") != "completed":
+        raise ValueError(f"Cannot evaluate non-completed run {run_dir.name} (status={manifest.get('status')!r})")
+
+    recorded_ckpt_sha = ((manifest.get("checkpoints") or {}).get("sha256") or {}).get("final")
+    actual_ckpt_sha = sha256_file(final_ckpt)
+    if not recorded_ckpt_sha or recorded_ckpt_sha != actual_ckpt_sha:
+        raise ValueError(
+            f"Final checkpoint SHA-256 mismatch for {run_dir.name}: "
+            f"manifest={recorded_ckpt_sha!r} vs disk={actual_ckpt_sha!r}"
+        )
+
+    cfg = OmegaConf.load(config_path)
+    payload = torch.load(final_ckpt, map_location="cpu", weights_only=True)
+
+    stored_widths = [int(w) for w in payload.get("hidden_sizes", [])]
+    manifest_widths = [int(w) for w in manifest.get("final_widths", [])]
+    if not stored_widths or (manifest_widths and stored_widths != manifest_widths):
+        raise ValueError(
+            f"Checkpoint hidden_sizes {stored_widths} do not match manifest final_widths {manifest_widths} in {run_dir.name}"
+        )
+    cfg.model.hidden_sizes = stored_widths
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model = _build_model(cfg, dev)
+    model.load_state_dict(payload["state_dict"], strict=True)
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    dm = _instantiate_datamodule(cfg.data, cfg.model)
+    if hasattr(dm, "dataset_manifest"):
+        live_ds_manifest = dm.dataset_manifest()
+        recorded_ds_manifest = manifest.get("dataset_manifest") or {}
+        rec_splits = recorded_ds_manifest.get("split_sha256")
+        live_splits = live_ds_manifest.get("split_sha256")
+        if not rec_splits or rec_splits != live_splits:
+            raise ValueError(
+                f"Dataset split SHA-256 mismatch for {run_dir.name}: "
+                f"recorded={rec_splits} vs live={live_splits}"
+            )
+
+    expected_order = [int(c) for c in manifest.get("class_order", [])]
+    learned_classes = [int(c) for c in payload.get("learned", expected_order)]
+    if not learned_classes or (expected_order and learned_classes != expected_order):
+        raise ValueError(
+            f"Checkpoint learned classes {learned_classes} do not match expected class_order {expected_order} in {run_dir.name}"
+        )
+    top_level = len(stored_widths) - 1
+    param_count = int(sum(p.numel() for p in model.parameters()))
+    if int(manifest.get("parameter_count", 0)) not in (0, param_count):
+        raise ValueError(
+            f"Parameter count mismatch in {run_dir.name}: model={param_count} vs manifest={manifest.get('parameter_count')}"
+        )
+    widths_json = json.dumps(stored_widths, separators=(",", ":"))
+
+    rows: list[dict[str, Any]] = []
+    class_mses: list[float] = []
+    class_fg_mses: list[float] = []
+    total_samples = 0
+
+    with torch.no_grad():
+        for cls in learned_classes:
+            if not hasattr(dm, "get_class_dataset"):
+                raise RuntimeError(f"DataModule {type(dm).__name__} does not implement get_class_dataset")
+            subset = dm.get_class_dataset(cls, split="test", allow_sealed_test=True)
+            n_samples = len(subset)
+            if n_samples == 0:
+                raise ValueError(f"Empty sealed test split for class {cls} in {run_dir.name}")
+            loader = _dataloader(
+                subset,
+                batch_size=int(cfg.data.batch_size),
+                num_workers=0,
+                shuffle=False,
+            )
+            sq_errs: list[torch.Tensor] = []
+            for batch in loader:
+                x = batch[0].to(dev, non_blocking=True)
+                recon = model.forward_partial(x, top_level)
+                err = model.reconstruction_error(recon, x)
+                sq_errs.append(err.detach().cpu())
+            cls_mse = float(torch.cat(sq_errs).mean().item()) if sq_errs else float("nan")
+            cls_fg = _foreground_reconstruction_mse(model, loader, level=top_level)
+            class_mses.append(cls_mse)
+            if not (cls_fg != cls_fg):  # not NaN
+                class_fg_mses.append(cls_fg)
+            total_samples += n_samples
+            rows.append(
+                {
+                    "campaign_id": manifest.get("campaign_id", run_dir.parent.name),
+                    "run_id": manifest.get("run_id", run_dir.name),
+                    "condition": manifest.get("condition", ""),
+                    "seed": int(manifest.get("seed", 0)),
+                    "split": "test",
+                    "evaluated_class": int(cls),
+                    "sample_count": n_samples,
+                    "macro_mse": cls_mse,
+                    "foreground_mse": cls_fg,
+                    "final_widths": widths_json,
+                    "parameter_count": param_count,
+                }
+            )
+
+    agg_mse = sum(class_mses) / len(class_mses) if class_mses else float("nan")
+    agg_fg = sum(class_fg_mses) / len(class_fg_mses) if class_fg_mses else float("nan")
+    rows.insert(
+        0,
+        {
+            "campaign_id": manifest.get("campaign_id", run_dir.parent.name),
+            "run_id": manifest.get("run_id", run_dir.name),
+            "condition": manifest.get("condition", ""),
+            "seed": int(manifest.get("seed", 0)),
+            "split": "test",
+            "evaluated_class": "aggregate",
+            "sample_count": total_samples,
+            "macro_mse": agg_mse,
+            "foreground_mse": agg_fg,
+            "final_widths": widths_json,
+            "parameter_count": param_count,
+        },
+    )
+    return rows
+
+
+def evaluate_campaign_test(
+    campaign_dir: Path,
+    *,
+    output_csv: Path | None = None,
+    overwrite: bool = False,
+) -> Path:
+    campaign_dir = campaign_dir.expanduser().resolve()
+    if not campaign_dir.is_dir():
+        raise FileNotFoundError(f"Campaign directory not found: {campaign_dir}")
+
+    target = output_csv or (campaign_dir / "final_test_metrics.csv")
+    if target.exists() and not overwrite:
+        raise FileExistsError(
+            f"Sealed test evaluation already exists at {target}. Pass overwrite=True to replace."
+        )
+
+    campaign_manifest_path = campaign_dir / "campaign_manifest.json"
+    if not campaign_manifest_path.is_file():
+        raise FileNotFoundError(f"Missing campaign_manifest.json in {campaign_dir}")
+    campaign_manifest = json.loads(campaign_manifest_path.read_text(encoding="utf-8"))
+    counts = campaign_manifest.get("counts") or {}
+    expected_total = int(counts.get("total", 0))
+    completed_count = int(counts.get("completed", 0))
+    failed_count = int(counts.get("failed", 0))
+    if expected_total <= 0 or completed_count != expected_total or failed_count > 0:
+        raise ValueError(
+            f"Campaign {campaign_dir.name} is incomplete or has failed runs: counts={counts}"
+        )
+
+    manifest_runs = campaign_manifest.get("runs") or []
+    if len(manifest_runs) != expected_total:
+        raise ValueError(
+            f"Campaign {campaign_dir.name} run list length {len(manifest_runs)} != expected total {expected_total}"
+        )
+
+    all_rows: list[dict[str, Any]] = []
+    for rm_entry in manifest_runs:
+        run_id = str(rm_entry.get("run_id", ""))
+        run_dir = campaign_dir / run_id
+        if not (run_dir / "run_manifest.json").is_file():
+            raise FileNotFoundError(f"Missing run_manifest.json for expected run {run_id}")
+        all_rows.extend(evaluate_run_on_test(run_dir))
+
+    if not all_rows:
+        raise ValueError(f"No test evaluation rows produced for campaign {campaign_dir}")
+
+    with target.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=FINAL_TEST_FIELDS)
+        writer.writeheader()
+        writer.writerows(all_rows)
+    return target
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--campaign",
+        type=Path,
+        required=True,
+        help="Path to the campaign archive directory",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output CSV path (defaults to <campaign>/final_test_metrics.csv)",
+    )
+    args = parser.parse_args()
+    out = evaluate_campaign_test(args.campaign, output_csv=args.output)
+    print(f"Wrote sealed test evaluation to {out}")
+
+
+if __name__ == "__main__":
+    main()

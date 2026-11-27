@@ -21,10 +21,12 @@ class DatasetReplay:
         self.device = torch.device(storage_device)
         self.stats: Dict[int, Dict[str, torch.Tensor]] = {}
         self._class_weights: Dict[int, float] = {}
+        self.generated_counts: Dict[int, int] = {}
 
     def reset(self) -> None:
         self.stats.clear()
         self._class_weights = {}
+        self.generated_counts.clear()
 
     def _normalize_samples(self, samples: torch.Tensor) -> torch.Tensor:
         flat = samples.view(samples.size(0), -1)
@@ -101,7 +103,10 @@ class DatasetReplay:
 
     def describe(self) -> Dict[int, Dict[str, float]]:
         return {
-            int(cls): {"count": float(stats.get("count", 0))}
+            int(cls): {
+                "count": float(stats.get("count", 0)),
+                "generated_count": float(self.generated_counts.get(int(cls), 0)),
+            }
             for cls, stats in self.stats.items()
         }
 
@@ -112,6 +117,7 @@ class DatasetReplay:
         if samples.numel() == 0:
             raise RuntimeError(f"Replay buffer for class {cls} is empty")
         idx = torch.randint(0, samples.size(0), (n,), device=samples.device)
+        self.generated_counts[int(cls)] = int(self.generated_counts.get(int(cls), 0)) + int(n)
         return samples.index_select(0, idx).to(self.device)
 
     @torch.no_grad()

@@ -1,5 +1,6 @@
 import inspect
 import math
+import time
 import warnings
 from collections.abc import Mapping
 from typing import Any, Callable, List, Optional
@@ -251,6 +252,17 @@ class NeurogenesisTrainer:
         self._replay_counters: dict[str, Any] = {
             "samples": 0,
             "by_class": {},
+        }
+        self.phase_metrics: dict[str, float | int] = {
+            "plasticity_wall_seconds": 0.0,
+            "stability_wall_seconds": 0.0,
+            "next_layer_wall_seconds": 0.0,
+            "global_coupling_wall_seconds": 0.0,
+            "replay_fit_wall_seconds": 0.0,
+            "plasticity_parameter_updates": 0,
+            "stability_parameter_updates": 0,
+            "next_layer_parameter_updates": 0,
+            "global_coupling_parameter_updates": 0,
         }
 
         # counter for how many classes we've learned so far
@@ -1863,6 +1875,9 @@ class NeurogenesisTrainer:
         for level in pbar_levels:
             added = 0
             level_update_steps_before = int(getattr(self.ae, "update_steps", 0))
+            level_plasticity_updates = 0
+            level_stability_updates = 0
+            level_rounds: list[dict[str, Any]] = []
             self.ae._plastic_to_mature()
             n_plastic_neurons = 0
             requested_nodes_total = 0
@@ -1981,6 +1996,13 @@ class NeurogenesisTrainer:
                     )
                     break
 
+                prev_n_outliers = int(n_outliers)
+                prev_mean_mse = float(outlier_history[level][-1]["mean_mse"])
+                prev_threshold = float(
+                    outlier_history[level][-1]
+                    .get("diagnostics", {})
+                    .get("effective_threshold", self.thresholds[level])
+                )
                 self.ae.add_new_nodes(level, num_new)
                 n_plastic_neurons += num_new
                 accepted_nodes_total += num_new
@@ -2009,6 +2031,8 @@ class NeurogenesisTrainer:
                 )
                 replay_before = self._snapshot_replay_counters()
 
+                t_p0 = time.perf_counter()
+                upd_p0 = int(getattr(self.ae, "update_steps", 0))
                 hist = self.ae.plasticity_phase(
                     loader=outliers_loader,
                     level=level,
@@ -2018,6 +2042,10 @@ class NeurogenesisTrainer:
                     forward_fn=self._phase_forward_fn(level, "plasticity"),
                     epoch_logger=epoch_logger,
                 )
+                p_upd = int(getattr(self.ae, "update_steps", 0)) - upd_p0
+                self.phase_metrics["plasticity_wall_seconds"] = float(self.phase_metrics["plasticity_wall_seconds"]) + (time.perf_counter() - t_p0)
+                self.phase_metrics["plasticity_parameter_updates"] = int(self.phase_metrics["plasticity_parameter_updates"]) + p_upd
+                level_plasticity_updates += p_upd
                 if param_before is not None:
                     self._log_param_delta(
                         before=param_before,
@@ -2078,7 +2106,13 @@ class NeurogenesisTrainer:
                     "epoch_logger": epoch_logger,
                     "replay_loss_weight": self.stability_replay_loss_weight,
                 }
+                t_s0 = time.perf_counter()
+                upd_s0 = int(getattr(self.ae, "update_steps", 0))
                 hist = self._scheduled_stability_phase(**stability_kwargs)
+                s_upd = int(getattr(self.ae, "update_steps", 0)) - upd_s0
+                self.phase_metrics["stability_wall_seconds"] = float(self.phase_metrics["stability_wall_seconds"]) + (time.perf_counter() - t_s0)
+                self.phase_metrics["stability_parameter_updates"] = int(self.phase_metrics["stability_parameter_updates"]) + s_upd
+                level_stability_updates += s_upd
                 if param_before is not None:
                     self._log_param_delta(
                         before=param_before,
@@ -2121,6 +2155,8 @@ class NeurogenesisTrainer:
                 step_stability += 1
                 last_loss = mean_loss
 
+                t_gc0 = time.perf_counter()
+                upd_gc0 = int(getattr(self.ae, "update_steps", 0))
                 self._run_global_coupling(
                     class_id=class_id,
                     loader=loader,
@@ -2130,6 +2166,8 @@ class NeurogenesisTrainer:
                     level=level,
                     round_idx=round_idx,
                 )
+                self.phase_metrics["global_coupling_wall_seconds"] = float(self.phase_metrics["global_coupling_wall_seconds"]) + (time.perf_counter() - t_gc0)
+                self.phase_metrics["global_coupling_parameter_updates"] = int(self.phase_metrics["global_coupling_parameter_updates"]) + (int(getattr(self.ae, "update_steps", 0)) - upd_gc0)
 
                 errs = self._get_recon_errors(loader, level)
                 self.history[class_id]["layer_errors"][level].append(errs.clone())
@@ -2172,6 +2210,24 @@ class NeurogenesisTrainer:
                                 (str(class_id), int(level), int(iteration_idx)), {}
                             )
                         ),
+                    }
+                )
+                level_rounds.append(
+                    {
+                        "round": int(round_idx),
+                        "size_before": int(nodes_existing),
+                        "size_after": int(self.ae.hidden_sizes[level]),
+                        "nodes_requested": int(request["requested_new_nodes"]),
+                        "nodes_added": int(num_new),
+                        "threshold": prev_threshold,
+                        "outliers_before": prev_n_outliers,
+                        "outliers_after": int(n_outliers),
+                        "max_outliers": int(max_outliers_allowed),
+                        "loss_before": prev_mean_mse,
+                        "loss_after": float(outlier_history[level][-1]["mean_mse"]),
+                        "plasticity_updates": int(p_upd),
+                        "stability_updates": int(s_upd),
+                        "next_layer_updates": 0,
                     }
                 )
                 if self.logger:
@@ -2244,11 +2300,17 @@ class NeurogenesisTrainer:
                     "parameter_update_steps": int(
                         getattr(self.ae, "update_steps", 0) - level_update_steps_before
                     ),
+                    "plasticity_updates": int(level_plasticity_updates),
+                    "stability_updates": int(level_stability_updates),
+                    "next_layer_updates": 0,
+                    "rounds": level_rounds,
                 }
             )
 
             # Next-layer plasticity & stability
             if level + 1 < num_layers and step_plasticety > 0:
+                t_nl0 = time.perf_counter()
+                upd_nl0 = int(getattr(self.ae, "update_steps", 0))
                 phase_es_cfg = self._build_phase_early_stop_cfg(level + 1, phase="plasticity")
                 self.ae.plasticity_phase(
                     loader,
@@ -2273,7 +2335,15 @@ class NeurogenesisTrainer:
                     forward_fn=self._phase_forward_fn(level + 1, "stability"),
                     replay_loss_weight=self.stability_replay_loss_weight,
                 )
+                nl_upd = int(getattr(self.ae, "update_steps", 0)) - upd_nl0
+                self.phase_metrics["next_layer_wall_seconds"] = float(self.phase_metrics["next_layer_wall_seconds"]) + (time.perf_counter() - t_nl0)
+                self.phase_metrics["next_layer_parameter_updates"] = int(self.phase_metrics["next_layer_parameter_updates"]) + nl_upd
+                level_reports[-1]["next_layer_updates"] = int(nl_upd)
+                if level_rounds:
+                    level_rounds[-1]["next_layer_updates"] = int(nl_upd)
 
+            t_gc_lvl0 = time.perf_counter()
+            upd_gc_lvl0 = int(getattr(self.ae, "update_steps", 0))
             self._run_global_coupling(
                 class_id=class_id,
                 loader=loader,
@@ -2282,6 +2352,8 @@ class NeurogenesisTrainer:
                 trigger="after_level",
                 level=level,
             )
+            self.phase_metrics["global_coupling_wall_seconds"] = float(self.phase_metrics["global_coupling_wall_seconds"]) + (time.perf_counter() - t_gc_lvl0)
+            self.phase_metrics["global_coupling_parameter_updates"] = int(self.phase_metrics["global_coupling_parameter_updates"]) + (int(getattr(self.ae, "update_steps", 0)) - upd_gc_lvl0)
 
             if self.logger:
                 size = self.ae.hidden_sizes[level]
@@ -2291,6 +2363,8 @@ class NeurogenesisTrainer:
 
             pbar_levels.update(1)
         pbar_levels.close()
+        t_gc_cls0 = time.perf_counter()
+        upd_gc_cls0 = int(getattr(self.ae, "update_steps", 0))
         self._run_global_coupling(
             class_id=class_id,
             loader=loader,
@@ -2298,6 +2372,8 @@ class NeurogenesisTrainer:
             replay_only=replay_only,
             trigger="after_class",
         )
+        self.phase_metrics["global_coupling_wall_seconds"] = float(self.phase_metrics["global_coupling_wall_seconds"]) + (time.perf_counter() - t_gc_cls0)
+        self.phase_metrics["global_coupling_parameter_updates"] = int(self.phase_metrics["global_coupling_parameter_updates"]) + (int(getattr(self.ae, "update_steps", 0)) - upd_gc_cls0)
         update_steps_after = int(getattr(self.ae, "update_steps", 0))
         class_report: dict[str, Any] = {
             "class_id": int(class_id) if str(class_id).lstrip("-").isdigit() else str(class_id),
@@ -2439,7 +2515,9 @@ class NeurogenesisTrainer:
             leave=False,
         )
         if self.ir is not None:
+            t_irfit0 = time.perf_counter()
             self.ir.fit(loader)
+            self.phase_metrics["replay_fit_wall_seconds"] = float(self.phase_metrics["replay_fit_wall_seconds"]) + (time.perf_counter() - t_irfit0)
         self.log_global_sizes()
 
         if self.logger and sizes_before:

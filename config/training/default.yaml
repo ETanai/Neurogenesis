@@ -28,3 +28,4 @@ base_checkpoint: null      # optional pretrained NGAutoEncoder checkpoint to loa
 base_checkpoint_out: null  # optional path where a newly pretrained base model is saved
 incremental_checkpoint: null      # optional completed-class checkpoint to resume
 incremental_checkpoint_out: null  # atomically overwritten after every completed class
+checkpoint_dir: null              # optional directory for per-step retention (base.pt, step_02.pt, ..., final.pt)

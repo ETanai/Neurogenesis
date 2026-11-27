@@ -74,6 +74,7 @@ class IntrinsicReplay:
         # Will hold per-class: {"class_id": {"mean": (d,), "L": (d,d)}}
         self.stats: Dict[int, Dict[str, torch.Tensor]] = {}
         self._class_weights: Dict[int, float] = {}
+        self.generated_counts: Dict[int, int] = {}
         self.latent_dim = self._infer_encoder_latent_dim()
 
     def _infer_encoder_latent_dim(self) -> int:
@@ -395,6 +396,26 @@ class IntrinsicReplay:
         Returns `n` reconstructed images (flattened) via decoder.
         Shape: (n, *) matching decoder output, e.g. (n, 28*28).
         """
+        if not self.stats:
+            raise RuntimeError("No intrinsic replay statistics have been computed yet.")
+        if cls is None:
+            weights = class_weights or self._class_weights
+            if not weights:
+                raise RuntimeError("Class weights are undefined for intrinsic replay sampling.")
+            classes = list(weights.keys())
+            probs = torch.tensor([weights[c] for c in classes], dtype=torch.float, device=self.device)
+            probs = probs / probs.sum()
+            draw = torch.multinomial(probs, num_samples=int(n), replacement=True)
+            latents: list[torch.Tensor] = []
+            for cls_idx, count in zip(*torch.unique(draw, return_counts=True)):
+                cls_val = int(classes[int(cls_idx)])
+                cnt_int = int(count)
+                latents.append(self.sample_latent(cls_val, cnt_int))
+                self.generated_counts[cls_val] = int(self.generated_counts.get(cls_val, 0)) + cnt_int
+            zs = torch.cat(latents, dim=0)
+            return self.decoder(zs)
+
+        self.generated_counts[int(cls)] = int(self.generated_counts.get(int(cls), 0)) + int(n)
         zs = self.sample_latent(cls, n, class_weights=class_weights)  # (n, D)
         recons = self.decoder(zs)  # (n, input_dim)
         return recons
@@ -473,6 +494,7 @@ class IntrinsicReplay:
             cond = torch.linalg.cond(cov).item() if cov.numel() > 0 else float("nan")
             summary[int(cls)] = {
                 "count": float(stats.get("count", 0)),
+                "generated_count": float(self.generated_counts.get(int(cls), 0)),
                 "latent_var_mean": float(stats.get("latent_var_mean", 0.0)),
                 "cov_condition": float(cond),
                 "sampling_mode": self.sampling_mode,

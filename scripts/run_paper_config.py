@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import datetime as _dt
+import io
+import json
 import random
+import shutil
 import sys
+import time
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
@@ -16,9 +21,18 @@ from omegaconf import OmegaConf, open_dict
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
 
+from models.ng_autoencoder import NGAutoEncoder
+from scripts.plot_paper_results import plot_figure4_panels, plot_from_config
 from scripts.run_experiments import run
-from scripts.plot_paper_results import plot_from_config, plot_figure4_panels
+from utils.replication_artifacts import (
+    sha256_file,
+    update_campaign_manifest,
+    write_run_artifacts,
+)
 
 _DEFAULT_MLFLOW_DB = (REPO_ROOT / "mlflow.db").resolve()
 
@@ -54,17 +68,19 @@ def _ensure_runs(runs: Iterable[dict]) -> list[dict]:
     return run_list
 
 
-def _validate_paper_run(cfg, *, run_name: str) -> None:
+def _validate_paper_run(cfg, *, run_name: str, allow_unresolved_record: bool = False) -> None:
     """Reject paper runs whose resolved replay behavior contradicts their regime."""
     regime = str(cfg.experiment.get("regime", "")).lower()
+    allowed_actions = {"error", "record"} if allow_unresolved_record else {"error"}
+    action_spec = f" in {sorted(allowed_actions)}" if allow_unresolved_record else "=error"
     if regime == "ndl":
         unresolved_action = str(
             cfg.neurogenesis.get("unresolved_outlier_action", "record")
         ).lower()
-        if unresolved_action != "error":
+        if unresolved_action not in allowed_actions:
             raise ValueError(
                 f"Paper NDL run '{run_name}' must set "
-                "neurogenesis.unresolved_outlier_action=error so exhausted "
+                f"neurogenesis.unresolved_outlier_action{action_spec} so exhausted "
                 "capacity with unresolved outliers cannot pass silently."
             )
     if regime not in {"cl_ir", "ndl_ir"}:
@@ -72,6 +88,13 @@ def _validate_paper_run(cfg, *, run_name: str) -> None:
     if not bool(cfg.replay.get("enabled", False)):
         raise ValueError(f"Paper IR run '{run_name}' resolves with replay disabled.")
     replay_mode = str(cfg.replay.get("mode", "")).lower()
+    if replay_mode == "dataset":
+        if "dataset" in run_name.lower() or "oracle" in run_name.lower() or "clean" in run_name.lower():
+            return
+        raise ValueError(
+            f"Paper IR run '{run_name}' resolves to replay.mode={replay_mode!r}; "
+            "use replay.mode=intrinsic or label it as a dataset-replay control."
+        )
     if replay_mode != "intrinsic":
         raise ValueError(
             f"Paper IR run '{run_name}' resolves to replay.mode={replay_mode!r}; "
@@ -86,21 +109,113 @@ def _validate_paper_run(cfg, *, run_name: str) -> None:
         unresolved_action = str(
             cfg.neurogenesis.get("unresolved_outlier_action", "record")
         ).lower()
-        if unresolved_action != "error":
+        if unresolved_action not in allowed_actions:
             raise ValueError(
                 f"Paper NDL run '{run_name}' must set "
-                "neurogenesis.unresolved_outlier_action=error so exhausted "
+                f"neurogenesis.unresolved_outlier_action{action_spec} so exhausted "
                 "capacity with unresolved outliers cannot pass silently."
             )
 
 
-def _make_summary_paths(config_path: Path, timestamp: str) -> tuple[Path, Path, Path]:
+def assert_paired_capacity_parity(
+    *,
+    cl_cfg,
+    source_manifest: Mapping[str, Any],
+    run_name: str,
+) -> None:
+    """Assert exact encoder widths, mirrored decoder widths, parameter count, seed, split provenance, and curriculum parity."""
+    for req_key in ("final_widths", "mirrored_decoder_widths", "parameter_count", "seed", "class_order", "replay"):
+        if req_key not in source_manifest or source_manifest.get(req_key) is None:
+            raise ValueError(
+                f"Source NDL manifest for paired CL control '{run_name}' is missing required key '{req_key}'."
+            )
+    source_widths = [int(w) for w in source_manifest["final_widths"]]
+    cl_widths = [int(w) for w in cl_cfg.model.hidden_sizes]
+    if not source_widths or cl_widths != source_widths:
+        raise ValueError(
+            f"Paired CL control '{run_name}' hidden_sizes {cl_widths} do not match "
+            f"source NDL final_widths {source_widths}."
+        )
+    input_dim = int(cl_cfg.model.input_dim)
+    expected_decoder = list(reversed(cl_widths[:-1])) + [input_dim]
+    source_decoder = [int(w) for w in source_manifest["mirrored_decoder_widths"]]
+    if expected_decoder != source_decoder:
+        raise ValueError(
+            f"Paired CL control '{run_name}' mirrored decoder widths {expected_decoder} "
+            f"do not match source NDL {source_decoder}."
+        )
+    probe_model = NGAutoEncoder(
+        input_dim=input_dim,
+        hidden_sizes=cl_widths,
+        activation=cl_cfg.model.activation,
+        activation_latent=cl_cfg.model.activation_latent,
+        activation_last=cl_cfg.model.activation_last,
+    )
+    cl_params = int(sum(p.numel() for p in probe_model.parameters()))
+    source_params = int(source_manifest["parameter_count"])
+    if source_params <= 0 or cl_params != source_params:
+        raise ValueError(
+            f"Paired CL control '{run_name}' parameter count {cl_params} does not match "
+            f"source NDL parameter count {source_params}."
+        )
+    if int(cl_cfg.seed) != int(source_manifest["seed"]):
+        raise ValueError(
+            f"Paired CL control '{run_name}' seed {cl_cfg.seed} does not match "
+            f"source NDL seed {source_manifest.get('seed')}."
+        )
+    cl_order = [int(c) for c in cl_cfg.experiment.base_classes] + [
+        int(c) for c in cl_cfg.experiment.incremental_classes
+    ]
+    source_order = [int(c) for c in source_manifest["class_order"]]
+    if not source_order or cl_order != source_order:
+        raise ValueError(
+            f"Paired CL control '{run_name}' class order {cl_order} does not match "
+            f"source NDL class order {source_order}."
+        )
+    cl_replay_enabled = bool(cl_cfg.replay.get("enabled", False))
+    cl_replay_mode = str(cl_cfg.replay.get("mode", "none")).lower() if cl_replay_enabled else "none"
+    source_replay = source_manifest["replay"]
+    if not isinstance(source_replay, Mapping) or "enabled" not in source_replay or "mode" not in source_replay:
+        raise ValueError(f"Source NDL manifest for '{run_name}' has incomplete replay metadata: {source_replay}")
+    source_replay_mode = (
+        str(source_replay["mode"]).lower()
+        if bool(source_replay["enabled"])
+        else "none"
+    )
+    if cl_replay_mode != source_replay_mode:
+        raise ValueError(
+            f"Paired CL control '{run_name}' replay mode {cl_replay_mode!r} does not match "
+            f"source NDL replay mode {source_replay_mode!r}."
+        )
+    source_ds = source_manifest.get("dataset_manifest")
+    if isinstance(source_ds, Mapping) and source_ds:
+        cl_split_seed = int(cl_cfg.data.get("split_seed", 20260819) or 20260819)
+        if "split_seed" in source_ds and int(source_ds["split_seed"]) != cl_split_seed:
+            raise ValueError(
+                f"Paired CL control '{run_name}' split_seed {cl_split_seed} does not match "
+                f"source NDL split_seed {source_ds['split_seed']}."
+            )
+        cl_val_frac = float(cl_cfg.data.get("validation_fraction", 0.0) or 0.0)
+        if "validation_fraction" in source_ds and abs(float(source_ds["validation_fraction"]) - cl_val_frac) > 1e-9:
+            raise ValueError(
+                f"Paired CL control '{run_name}' validation_fraction {cl_val_frac} does not match "
+                f"source NDL validation_fraction {source_ds['validation_fraction']}."
+            )
+
+
+def _make_summary_paths(
+    config_path: Path, timestamp: str, output_dir: Path | None = None
+) -> tuple[Path, Path, Path]:
     root = (
-        Path(__file__).resolve().parents[1]
-        / "outputs"
-        / "paper_runs"
-        / config_path.stem
-        / timestamp
+        output_dir.expanduser().resolve()
+        if output_dir is not None
+        else (
+            Path(__file__).resolve().parents[1]
+            / "outputs"
+            / "paper_runs"
+            / config_path.stem
+            / timestamp
+        )
     )
     root.mkdir(parents=True, exist_ok=True)
     figure_path = root / f"{config_path.stem}_summary.png"
@@ -150,12 +265,85 @@ def _log_summary_run(
 
 def _default_tracking_uri() -> str:
     """Return a SQLite MLflow tracking URI compatible with MLflow 3.x."""
-
     _DEFAULT_MLFLOW_DB.parent.mkdir(parents=True, exist_ok=True)
     return f"sqlite:///{_DEFAULT_MLFLOW_DB.as_posix()}"
 
 
-def run_from_config(config_path: Path) -> None:
+class _StreamTee:
+    """Tee writes to the original stream and an in-memory StringIO buffer."""
+
+    def __init__(self, primary, buffer: io.StringIO) -> None:
+        self._primary = primary
+        self._buffer = buffer
+
+    def write(self, data: str) -> int:
+        if data:
+            self._buffer.write(data)
+            self._primary.write(data)
+        return len(data)
+
+    def flush(self) -> None:
+        self._primary.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._primary, "isatty", lambda: False)())
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._primary, "encoding", "utf-8")
+
+
+@contextmanager
+def _capture_stdio():
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    old_out, old_err = sys.stdout, sys.stderr
+    sys.stdout = _StreamTee(old_out, out_buf)
+    sys.stderr = _StreamTee(old_err, err_buf)
+    try:
+        yield out_buf, err_buf
+    finally:
+        sys.stdout = old_out
+        sys.stderr = old_err
+
+
+def _archive_prior_attempt(run_dir: Path) -> int:
+    """Preserve prior failed/interrupted attempt files under run_dir/attempts/attempt_XX."""
+    attempts_dir = run_dir / "attempts"
+    existing_nums = [
+        int(p.name.removeprefix("attempt_"))
+        for p in attempts_dir.glob("attempt_*")
+        if p.is_dir() and p.name.removeprefix("attempt_").isdigit()
+    ] if attempts_dir.is_dir() else []
+    status_file = run_dir / "status.json"
+    if status_file.is_file():
+        prior_attempt = (max(existing_nums) + 1) if existing_nums else 1
+        try:
+            st_data = json.loads(status_file.read_text(encoding="utf-8"))
+            if isinstance(st_data, dict) and str(st_data.get("attempt", "")).isdigit():
+                prior_attempt = int(st_data["attempt"])
+        except Exception:
+            pass
+        dest = attempts_dir / f"attempt_{prior_attempt:02d}"
+        dest.mkdir(parents=True, exist_ok=True)
+        for fname in ("status.json", "run_manifest.json", "stdout.log", "stderr.log"):
+            src = run_dir / fname
+            if src.is_file():
+                shutil.copy2(src, dest / fname)
+        return max([prior_attempt, *existing_nums], default=0) + 1
+    return (max(existing_nums) + 1) if existing_nums else 1
+
+
+def run_from_config(
+    config_path: Path,
+    *,
+    output_dir: Path | None = None,
+    resume: bool = False,
+    selected_seed: int | None = None,
+    device: str | None = None,
+    on_run_completed: Callable[[Path, Mapping[str, Any]], None] | None = None,
+    source_git: Mapping[str, Any] | None = None,
+) -> Path:
     data = OmegaConf.to_container(OmegaConf.load(config_path), resolve=True)
     if not isinstance(data, dict):
         raise ValueError(f"Paper config {config_path} must be a mapping at the top level.")
@@ -163,6 +351,8 @@ def run_from_config(config_path: Path) -> None:
     repetitions = max(int(data.get("repetitions", 1)), 1)
     seed_cfg = data.get("seed", {}) or {}
     seeds = _generate_seeds(repetitions, seed_cfg)
+    if selected_seed is not None and selected_seed not in seeds:
+        raise ValueError(f"Seed {selected_seed} is absent from the frozen campaign: {seeds}")
     runs = _ensure_runs(data.get("runs", []))
     mlflow_cfg = data.get("mlflow", {}) or {}
     experiment_name_base = mlflow_cfg.get("experiment_name")
@@ -178,22 +368,74 @@ def run_from_config(config_path: Path) -> None:
     run_prefix = mlflow_cfg.get("run_name_prefix", config_path.stem)
     timestamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     experiment_name = f"{experiment_name_base}_{timestamp}" if experiment_name_base else None
-    summary_root, figure_path, json_path = _make_summary_paths(config_path, timestamp)
+    summary_root, figure_path, json_path = _make_summary_paths(config_path, timestamp, output_dir)
+    campaign_id = summary_root.name
     extra_artifacts: list[Path] = []
+
+    evidence_tier = str(data.get("evidence_tier", "smoke" if "smoke" in config_path.stem.lower() else "confirmatory"))
+    allow_unresolved_record = bool(data.get("allow_unresolved_record", evidence_tier == "smoke"))
+
+    claims_rel = data.get("claims_file")
+    claims_src = (REPO_ROOT / str(claims_rel)).resolve() if claims_rel else None
+    archived_claims = summary_root / "claims.yaml"
+
+    campaign_manifest_path = summary_root / "campaign_manifest.json"
+    if resume and campaign_manifest_path.is_file():
+        existing_campaign = OmegaConf.to_container(OmegaConf.load(campaign_manifest_path), resolve=True)
+        if isinstance(existing_campaign, dict):
+            old_hash = existing_campaign.get("config_sha256")
+            cur_hash = sha256_file(config_path)
+            if old_hash and cur_hash and old_hash != cur_hash:
+                raise ValueError(
+                    f"Cannot resume campaign in {summary_root}: config hash changed "
+                    f"({old_hash} != {cur_hash})."
+                )
+            if claims_src and claims_src.is_file() and archived_claims.is_file():
+                if sha256_file(claims_src) != sha256_file(archived_claims):
+                    raise ValueError(
+                        f"Cannot resume campaign in {summary_root}: claims.yaml hash changed."
+                    )
+
+    if claims_src and claims_src.is_file():
+        shutil.copy2(claims_src, archived_claims)
+
+    run_manifests: list[dict[str, Any]] = []
 
     for rep_idx in range(repetitions):
         seed_value = seeds[rep_idx]
+        if selected_seed is not None and seed_value != selected_seed:
+            continue
         rep_suffix = f"_rep{rep_idx + 1}" if repetitions > 1 else ""
         completed_sizes: dict[str, list[int]] = {}
+        completed_manifests: dict[str, dict[str, Any]] = {}
         for run_spec in runs:
             run_name = str(run_spec.get("name", "run"))
             description = run_spec.get("description", run_name)
+            run_id = f"{run_name}_seed_{seed_value}"
+            run_dir = summary_root / run_id
+            run_manifest_file = run_dir / "run_manifest.json"
+
+            if resume and run_manifest_file.is_file():
+                cached_rm = OmegaConf.to_container(OmegaConf.load(run_manifest_file), resolve=True)
+                if isinstance(cached_rm, dict) and cached_rm.get("status") == "completed":
+                    final_ckpt = run_dir / "checkpoints" / "final.pt"
+                    rec_ckpt_sha = ((cached_rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
+                    if not final_ckpt.is_file() or not rec_ckpt_sha or sha256_file(final_ckpt) != rec_ckpt_sha:
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached final.pt missing or SHA-256 mismatch."
+                        )
+                    completed_sizes[run_name] = [int(w) for w in cached_rm.get("final_widths", [])]
+                    completed_manifests[run_name] = cached_rm
+                    run_manifests.append(cached_rm)
+                    continue
+
             overrides: list[str] = list(run_spec.get("overrides", []))
             if not overrides:
                 raise ValueError(
                     f"Run '{run_name}' in {config_path} must specify Hydra overrides."
                 )
             control_size_from = run_spec.get("control_size_from")
+            source_ndl_run_id: str | None = None
             if control_size_from:
                 source_name = str(control_size_from)
                 if source_name not in completed_sizes:
@@ -203,6 +445,7 @@ def run_from_config(config_path: Path) -> None:
                     )
                 sizes = ",".join(str(size) for size in completed_sizes[source_name])
                 overrides.append(f"experiment.control_hidden_sizes=[{sizes}]")
+                source_ndl_run_id = f"{source_name}_seed_{seed_value}"
             mlflow_run_name = f"{run_prefix}_{run_name}{rep_suffix}_{timestamp}"
             overrides.extend(
                 [
@@ -216,12 +459,17 @@ def run_from_config(config_path: Path) -> None:
                 random.Random(seed_value).shuffle(incremental)
                 with open_dict(cfg):
                     cfg.experiment.incremental_classes = incremental
-            _validate_paper_run(cfg, run_name=run_name)
             with open_dict(cfg):
+                if device is not None:
+                    cfg.training.device = device
+                    cfg.logging.mlflow.enabled = False
                 cfg.paper_experiment = f"{config_path.stem}/{run_name}{rep_suffix}"
                 if experiment_name:
                     cfg.logging.mlflow.experiment_name = experiment_name
                 cfg.logging.mlflow.tracking_uri = resolved_tracking_uri
+                if not cfg.training.get("checkpoint_dir"):
+                    cfg.training.checkpoint_dir = str((run_dir / "checkpoints").resolve())
+
             print(
                 "\n=== Running {cfg_name}: {desc} | repeat {cur}/{total} | seed={seed} ===".format(
                     cfg_name=config_path.stem,
@@ -231,36 +479,157 @@ def run_from_config(config_path: Path) -> None:
                     seed=seed_value,
                 )
             )
-            result = run(cfg)
-            completed_sizes[run_name] = [int(size) for size in result["model"].hidden_sizes]
+            started_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            run_dir.mkdir(parents=True, exist_ok=True)
+            attempt_num = _archive_prior_attempt(run_dir)
+            (run_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "campaign_id": campaign_id,
+                        "run_id": run_id,
+                        "condition": run_name,
+                        "seed": int(seed_value),
+                        "status": "running",
+                        "attempt": attempt_num,
+                        "started_at": started_at,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            t0 = time.perf_counter()
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            try:
+                _validate_paper_run(
+                    cfg,
+                    run_name=run_name,
+                    allow_unresolved_record=allow_unresolved_record,
+                )
+                if control_size_from and str(control_size_from) in completed_manifests:
+                    from scripts.run_experiments import (
+                        _apply_control_model_overrides,
+                        _apply_experiment_model_overrides,
+                    )
 
-    if experiment_name:
+                    _apply_experiment_model_overrides(cfg)
+                    _apply_control_model_overrides(cfg)
+                    assert_paired_capacity_parity(
+                        cl_cfg=cfg,
+                        source_manifest=completed_manifests[str(control_size_from)],
+                        run_name=run_name,
+                    )
+
+                with _capture_stdio() as (out_buf, err_buf):
+                    result = run(cfg)
+                if control_size_from and str(control_size_from) in completed_manifests:
+                    source_ds = completed_manifests[str(control_size_from)].get("dataset_manifest") or {}
+                    cur_ds = result.get("dataset_manifest") or {}
+                    if source_ds.get("split_sha256") != cur_ds.get("split_sha256"):
+                        raise ValueError(
+                            f"Paired CL control '{run_name}' dataset split_sha256 {cur_ds.get('split_sha256')} "
+                            f"does not match source NDL {source_ds.get('split_sha256')}."
+                        )
+                elapsed = time.perf_counter() - t0
+                completed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+                rm = write_run_artifacts(
+                    run_dir=run_dir,
+                    campaign_id=campaign_id,
+                    run_id=run_id,
+                    condition=run_name,
+                    seed=seed_value,
+                    cfg=cfg,
+                    status="completed",
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    elapsed_seconds=elapsed,
+                    result=result,
+                    paired_run_id=source_ndl_run_id,
+                    source_ndl_run_id=source_ndl_run_id,
+                    evidence_tier=evidence_tier,
+                    stdout_text=out_buf.getvalue(),
+                    stderr_text=err_buf.getvalue(),
+                    source_git=source_git,
+                )
+                run_manifests.append(rm)
+                update_campaign_manifest(
+                    campaign_dir=summary_root,
+                    campaign_id=campaign_id,
+                    config_path=config_path,
+                    run_manifests=run_manifests,
+                    source_git=source_git,
+                )
+                completed_sizes[run_name] = [int(size) for size in result["model"].hidden_sizes]
+                completed_manifests[run_name] = rm
+            except Exception as err:
+                elapsed = time.perf_counter() - t0
+                completed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+                rm = write_run_artifacts(
+                    run_dir=run_dir,
+                    campaign_id=campaign_id,
+                    run_id=run_id,
+                    condition=run_name,
+                    seed=seed_value,
+                    cfg=cfg,
+                    status="failed",
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    elapsed_seconds=elapsed,
+                    result=None,
+                    error=err,
+                    paired_run_id=source_ndl_run_id,
+                    source_ndl_run_id=source_ndl_run_id,
+                    evidence_tier=evidence_tier,
+                    stdout_text=out_buf.getvalue(),
+                    stderr_text=err_buf.getvalue(),
+                    source_git=source_git,
+                )
+                run_manifests.append(rm)
+                update_campaign_manifest(
+                    campaign_dir=summary_root,
+                    campaign_id=campaign_id,
+                    config_path=config_path,
+                    run_manifests=run_manifests,
+                    source_git=source_git,
+                )
+                raise
+            if on_run_completed is not None:
+                on_run_completed(run_dir, rm)
+
+    if experiment_name and selected_seed is None:
         print(f"\n=== Generating summary artifacts for experiment '{experiment_name}' ===")
-        plot_from_config(
-            config_path,
-            figure_path,
-            json_path=json_path,
-            experiment_name_override=experiment_name,
-        )
-
-        if config_path.stem == "figure4":
-            panels_path = summary_root / f"{config_path.stem}_panels.png"
-            plot_figure4_panels(
+        try:
+            plot_from_config(
                 config_path,
-                panels_path,
+                figure_path,
+                json_path=json_path,
                 experiment_name_override=experiment_name,
             )
-            extra_artifacts.append(panels_path)
 
-        _log_summary_run(
-            experiment_name=experiment_name,
-            tracking_uri=resolved_tracking_uri,
-            config_path=config_path,
-            repetitions=repetitions,
-            runs_per_rep=len(runs),
-            seeds=seeds,
-            artifact_paths=[figure_path, json_path, *extra_artifacts],
-        )
+            if config_path.stem == "figure4":
+                panels_path = summary_root / f"{config_path.stem}_panels.png"
+                plot_figure4_panels(
+                    config_path,
+                    panels_path,
+                    experiment_name_override=experiment_name,
+                )
+                extra_artifacts.append(panels_path)
+
+            _log_summary_run(
+                experiment_name=experiment_name,
+                tracking_uri=resolved_tracking_uri,
+                config_path=config_path,
+                repetitions=repetitions,
+                runs_per_rep=len(runs),
+                seeds=seeds,
+                artifact_paths=[figure_path, json_path, *extra_artifacts],
+            )
+        except Exception as exc:
+            print(f"[run_paper_config] Warning: summary plotting skipped ({exc})")
+
+    return summary_root
 
 
 def _parse_args() -> argparse.Namespace:
@@ -271,14 +640,25 @@ def _parse_args() -> argparse.Namespace:
         "--config",
         type=Path,
         required=True,
-        help="Path to the paper config YAML (e.g., config/paper/mnist_cl.yaml)",
+        help="Path to the paper config YAML (e.g., config/paper/mnist_confirmation.yaml)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional campaign output directory (defaults to outputs/paper_runs/<stem>/<timestamp>)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an existing campaign directory, skipping completed run_ids",
     )
     return parser.parse_args()
 
 
 def main() -> None:
     args = _parse_args()
-    run_from_config(args.config)
+    run_from_config(args.config, output_dir=args.output_dir, resume=args.resume)
 
 
 if __name__ == "__main__":

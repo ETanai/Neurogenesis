@@ -1,0 +1,144 @@
+description: "Stage A deterministic smoke campaign ([1,7] -> 0) across all 6 factorial conditions with exact dynamic NDL-to-CL capacity matching and isolated train/val/test splits."
+evidence_tier: smoke
+allow_unresolved_record: true
+repetitions: 1
+seed:
+  base: 100
+  strategy: sequential
+
+claims_file: config/paper/claims.yaml
+
+mlflow:
+  experiment_name: neurogenesis-paper-mnist-smoke
+  run_name_prefix: mnist_smoke
+
+runs:
+  - name: ndl_dataset_oracle
+    description: "Smoke: NDL + original-data oracle replay."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0]
+      - experiment.incremental_train_limit_per_class=16
+      - experiment.regime=ndl
+      - replay.enabled=true
+      - replay.mode=dataset
+      - training.pretrain_epochs=1
+      - neurogenesis.plasticity_epochs=2
+      - neurogenesis.stability_epochs=2
+      - neurogenesis.next_layer_epochs=2
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.early_stop=null
+      - neurogenesis.unresolved_outlier_action=record
+      - logging.mlflow.enabled=false
+  - name: cl_dataset_oracle
+    description: "Smoke: Exact endpoint-capacity-matched CL + original-data oracle replay."
+    control_size_from: ndl_dataset_oracle
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0]
+      - experiment.incremental_train_limit_per_class=16
+      - experiment.regime=cl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - training.pretrain_epochs=1
+      - training.incremental_epochs=1
+      - logging.mlflow.enabled=false
+  - name: ndl_intrinsic
+    description: "Smoke: NDL + full-covariance Gaussian intrinsic replay."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0]
+      - experiment.incremental_train_limit_per_class=16
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=intrinsic
+      - replay.reuse_previous_stats=true
+      - replay.ir_sampling_mode=gaussian_full
+      - training.pretrain_epochs=1
+      - neurogenesis.plasticity_epochs=2
+      - neurogenesis.stability_epochs=2
+      - neurogenesis.next_layer_epochs=2
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.early_stop=null
+      - neurogenesis.unresolved_outlier_action=record
+      - logging.mlflow.enabled=false
+  - name: cl_intrinsic
+    description: "Smoke: Exact endpoint-capacity-matched CL + full-covariance Gaussian intrinsic replay."
+    control_size_from: ndl_intrinsic
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0]
+      - experiment.incremental_train_limit_per_class=16
+      - experiment.regime=cl_ir
+      - replay.enabled=true
+      - replay.mode=intrinsic
+      - replay.reuse_previous_stats=true
+      - replay.ir_sampling_mode=gaussian_full
+      - training.pretrain_epochs=1
+      - training.incremental_epochs=1
+      - logging.mlflow.enabled=false
+  - name: ndl_no_replay
+    description: "Smoke: NDL without replay."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0]
+      - experiment.incremental_train_limit_per_class=16
+      - experiment.regime=ndl
+      - replay.enabled=false
+      - training.pretrain_epochs=1
+      - neurogenesis.plasticity_epochs=2
+      - neurogenesis.stability_epochs=2
+      - neurogenesis.next_layer_epochs=2
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.early_stop=null
+      - neurogenesis.unresolved_outlier_action=record
+      - logging.mlflow.enabled=false
+  - name: cl_no_replay
+    description: "Smoke: Exact endpoint-capacity-matched CL without replay."
+    control_size_from: ndl_no_replay
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0]
+      - experiment.incremental_train_limit_per_class=16
+      - experiment.regime=cl
+      - replay.enabled=false
+      - training.pretrain_epochs=1
+      - training.incremental_epochs=1
+      - logging.mlflow.enabled=false

@@ -1,0 +1,366 @@
+"""Run fixed MNIST replication seeds through GPU Router and restore their archives."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+from statistics import mean
+from typing import TYPE_CHECKING, Any, Mapping
+
+from scripts.run_paper_config import REPO_ROOT, _generate_seeds, run_from_config
+from utils.replication_artifacts import sha256_file, update_campaign_manifest
+
+if TYPE_CHECKING:
+    from gpu_router.worker.context import TrialContext
+
+DEFAULT_CONFIG = "config/paper/mnist_smoke.yaml"
+ARCHIVE_NAME = "campaign.tar"
+CHECKPOINT_ARTIFACT = f"checkpoints/campaign/{ARCHIVE_NAME}"
+
+
+def _validation_metrics(run_dir: Path, manifest: Mapping[str, Any]) -> dict[str, float]:
+    result: dict[str, float] = {}
+    final_step = len(manifest["class_order"])
+    depth = len(manifest["final_widths"]) - 1
+    with (run_dir / "evaluation_trajectory.csv").open(newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source):
+            if (
+                row["split"] == "val"
+                and int(row["step"]) == final_step
+                and int(row["depth"]) == depth
+                and row["learned_status"] == "learned"
+                and int(row["evaluated_class"]) in manifest["class_order"]
+            ):
+                result[f"validation/class_{row['evaluated_class']}/mse"] = float(row["mean_mse"])
+    if len(result) != final_step:
+        raise ValueError(f"{manifest['run_id']} lacks a final validation MSE for each class")
+    result["validation/macro_mse"] = mean(result.values())
+    result["architecture/parameter_count"] = float(manifest["parameter_count"])
+    for index, width in enumerate(manifest["final_widths"], start=1):
+        result[f"architecture/width_{index}"] = float(width)
+    with (run_dir / "resource_metrics.json").open(encoding="utf-8") as source:
+        resources = json.load(source)
+    result.update(
+        {
+            f"resources/{name}": float(value)
+            for name, value in resources.items()
+            if isinstance(value, (int, float)) and name != "seed"
+        }
+    )
+    return result
+
+
+def _pack_campaign(campaign: Path, archive_path: Path) -> None:
+    with tarfile.open(archive_path, "w") as archive:
+        for path in sorted(campaign.iterdir()):
+            archive.add(path, arcname=path.name)
+
+
+def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> float:
+    """GPU Router objective. Keep each adaptive model and its fixed controls together."""
+    del shared_state
+    if params["require_cuda"] and not ctx.device.startswith("cuda"):
+        raise RuntimeError(f"GPU campaign requires CUDA, worker selected {ctx.device}")
+    source_git = {"git_commit": params["commit"], "git_dirty": False}
+
+    with tempfile.TemporaryDirectory(dir=ctx.staging_dir) as scratch:
+        campaign = Path(scratch) / params["campaign_id"]
+        campaign.mkdir()
+        scores: list[float] = []
+
+        def report_run(run_dir: Path, manifest: Mapping[str, Any]) -> None:
+            condition = manifest["condition"]
+            metrics = _validation_metrics(run_dir, manifest)
+            ctx.report(
+                step=len(scores),
+                metrics={f"{condition}/{name}": value for name, value in metrics.items()},
+            )
+            scores.append(metrics["validation/macro_mse"])
+            for name in (
+                "evaluation_trajectory.csv",
+                "growth_trajectory.csv",
+                "replay_diagnostics.csv",
+                "qualitative_manifest.csv",
+                "resource_metrics.json",
+            ):
+                ctx.log_artifact(run_dir / name, artifact_path=f"runs/{run_dir.name}")
+            for figure in sorted((run_dir / "figures").glob("*.png")):
+                ctx.log_artifact(figure, artifact_path=f"runs/{run_dir.name}/figures")
+
+        archive = Path(scratch) / ARCHIVE_NAME
+        try:
+            run_from_config(
+                REPO_ROOT / params["config"],
+                output_dir=campaign,
+                selected_seed=params["seed"],
+                device=ctx.device,
+                on_run_completed=report_run,
+                source_git=source_git,
+            )
+        except Exception:
+            _pack_campaign(campaign, archive)
+            ctx.log_artifact(archive, artifact_path="failed_campaign")
+            raise
+
+        _pack_campaign(campaign, archive)
+        ctx.log_checkpoint(archive, stage="campaign")
+    return mean(scores)
+
+
+def _verify_shard(
+    directory: Path, seed: int, metadata: Mapping[str, Any], config_path: Path
+) -> list[dict[str, Any]]:
+    manifest = json.loads((directory / "campaign_manifest.json").read_text(encoding="utf-8"))
+    expected_ids = {f"{condition}_seed_{seed}" for condition in metadata["conditions"]}
+    if (
+        manifest["campaign_id"] != metadata["campaign_id"]
+        or manifest["git_commit"] != metadata["commit"]
+        or manifest["git_dirty"]
+        or manifest["config_sha256"] != sha256_file(config_path)
+        or manifest["counts"]["completed"] != len(expected_ids)
+        or len(manifest["runs"]) != len(expected_ids)
+        or {entry["run_id"] for entry in manifest["runs"]} != expected_ids
+    ):
+        raise ValueError(f"Unexpected or incomplete campaign archive for seed {seed}")
+
+    run_manifests = []
+    for run in manifest["runs"]:
+        run_dir = directory / run["run_id"]
+        record = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+        if (
+            record["run_id"] != run["run_id"]
+            or record["seed"] != seed
+            or record["status"] != "completed"
+            or record["git_commit"] != metadata["commit"]
+            or record["git_dirty"]
+            or sha256_file(run_dir / "resolved_config.yaml") != record["config_sha256"]
+        ):
+            raise ValueError(f"Invalid run manifest for {run['run_id']}")
+        checkpoints = record["checkpoints"]["sha256"]
+        steps = range(len(record["base_classes"]) + 1, len(record["class_order"]) + 1)
+        required = {"base", "final", *(f"step_{step:02d}" for step in steps)}
+        if not required <= checkpoints.keys():
+            raise ValueError(f"Missing curriculum checkpoints for {run['run_id']}")
+        for stage, digest in checkpoints.items():
+            name = Path(record["checkpoints"]["paths"][stage]).name
+            if not digest or sha256_file(run_dir / "checkpoints" / name) != digest:
+                raise ValueError(f"Checkpoint checksum mismatch for {run['run_id']}/{name}")
+        run_manifests.append(record)
+    return run_manifests
+
+
+def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Path:
+    from mlflow import MlflowClient
+
+    client = MlflowClient(tracking_uri=metadata["tracking_uri"])
+    experiment = client.get_experiment_by_name(metadata["experiment"])
+    if experiment is None:
+        raise ValueError(f"Missing MLflow experiment {metadata['experiment']}")
+    completed: dict[int, str] = {}
+    for run in client.search_runs([experiment.experiment_id], max_results=1000):
+        if run.data.tags.get("gpu_router.role") != "trial" or run.info.status != "FINISHED":
+            continue
+        seed = int(run.data.params["seed"])
+        if seed in completed:
+            raise ValueError(f"Multiple completed GPU Router trials for seed {seed}")
+        completed[seed] = run.info.run_id
+    if set(completed) != set(metadata["seeds"]):
+        raise ValueError(f"Missing seed archives: {sorted(set(metadata['seeds']) - set(completed))}")
+
+    campaign = output / metadata["campaign_id"]
+    if campaign.exists():
+        raise FileExistsError(campaign)
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        scratch = Path(temp)
+        merged = scratch / "merged"
+        merged.mkdir()
+        manifests = []
+        for seed in metadata["seeds"]:
+            download = scratch / "download"
+            download.mkdir(exist_ok=True)
+            archive_path = client.download_artifacts(
+                completed[seed], CHECKPOINT_ARTIFACT, dst_path=str(download)
+            )
+            shard = scratch / f"seed_{seed}"
+            shard.mkdir()
+            with tarfile.open(archive_path) as archive:
+                archive.extractall(shard, filter="data")
+            records = _verify_shard(shard, seed, metadata, config_path)
+            manifests.extend(records)
+            claims = shard / "claims.yaml"
+            if sha256_file(claims) != metadata["claims_sha256"]:
+                raise ValueError(f"Claims hash mismatch for seed {seed}")
+            if not (merged / claims.name).exists():
+                claims.rename(merged / claims.name)
+            for record in records:
+                run_id = record["run_id"]
+                (shard / run_id).rename(merged / run_id)
+            Path(archive_path).unlink()
+        update_campaign_manifest(
+            campaign_dir=merged,
+            campaign_id=campaign.name,
+            config_path=config_path,
+            run_manifests=manifests,
+            source_git={"git_commit": metadata["commit"], "git_dirty": False},
+        )
+        merged.rename(campaign)
+    return campaign
+
+
+def _export_commit(revision: str, destination: Path) -> None:
+    archive_bytes = subprocess.check_output(["git", "archive", revision], cwd=REPO_ROOT)
+    bundle = destination.parent / "source.tar"
+    bundle.write_bytes(archive_bytes)
+    with tarfile.open(bundle) as archive:
+        archive.extractall(destination, filter="data")
+    bundle.unlink()
+
+
+def submit(args: argparse.Namespace) -> Path:
+    import optuna
+    from gpu_router import (
+        ClusterPool,
+        DataSpec,
+        EnvSpec,
+        LocalProvider,
+        ResourceSpec,
+        SafetySpec,
+        VastAIProvider,
+    )
+    from omegaconf import OmegaConf
+
+    output = args.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    job_path = output / "router_job.json"
+    if args.collect_only:
+        metadata = json.loads(job_path.read_text(encoding="utf-8"))
+        return collect(output, metadata, REPO_ROOT / metadata["config"])
+    if job_path.exists():
+        raise FileExistsError(f"GPU Router output already exists at {output}")
+
+    config_path = (REPO_ROOT / args.config).resolve()
+    config_rel = config_path.relative_to(REPO_ROOT).as_posix()
+    spec = OmegaConf.load(config_path)
+    if spec.seed.strategy != "sequential":
+        raise ValueError("GPU Router campaigns require a reproducible sequential seed list")
+    seeds = _generate_seeds(spec.repetitions, dict(spec.seed))
+    if args.seed is not None:
+        if args.seed not in seeds:
+            raise ValueError(f"Seed {args.seed} is absent from {config_path}")
+        seeds = [args.seed]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+    workers = min(args.workers, len(seeds))
+    cloud = args.provider == "vastai"
+
+    with tempfile.TemporaryDirectory(prefix="neurogenesis-router-") as temp:
+        source = Path(temp) / "source"
+        source.mkdir()
+        _export_commit(revision, source)
+        claims_path = source / str(spec.claims_file)
+        if (
+            sha256_file(source / config_rel) != sha256_file(config_path)
+            or sha256_file(claims_path) != sha256_file(REPO_ROOT / str(spec.claims_file))
+        ):
+            raise ValueError("Commit the campaign config and claims before submission")
+        tracking_uri = f"sqlite:///{output / 'mlflow.db'}"
+        metadata = {
+            "campaign_id": config_path.stem,
+            "commit": revision,
+            "config": config_rel,
+            "claims_sha256": sha256_file(claims_path),
+            "conditions": [str(run.name) for run in spec.runs],
+            "seeds": seeds,
+            "tracking_uri": tracking_uri,
+            "experiment": config_path.stem,
+            "provider": args.provider,
+        }
+        dataset = args.mnist_root.resolve()
+        if not (dataset / "MNIST" / "raw").is_dir():
+            raise FileNotFoundError(f"MNIST cache is missing from {dataset}")
+        provider = (
+            VastAIProvider(ssh_key_path=str(args.ssh_key.expanduser()))
+            if cloud
+            else LocalProvider(max_slots=workers, workdir=source, extract_bundles=False)
+        )
+        resources = (
+            ResourceSpec(min_vram_gb=8, min_disk_gb=40, max_dph=args.max_dph, boot_timeout_sec=480)
+            if cloud
+            else ResourceSpec(boot_timeout_sec=90)
+        )
+        env = EnvSpec(
+            sync_code=str(source) if cloud else None,
+            deps="pyproject.toml" if cloud else None,
+            env_vars={
+                "MNIST_DATA_DIR": f".data/{dataset.name}" if cloud else str(dataset),
+                "OMP_NUM_THREADS": str(args.cpu_threads),
+                "MKL_NUM_THREADS": str(args.cpu_threads),
+            },
+        )
+        pool = ClusterPool(
+            provider=provider,
+            resources=resources,
+            env=env,
+            data=DataSpec(upload_paths=[str(dataset)]) if cloud else DataSpec(),
+            safety=SafetySpec(
+                max_budget_usd=args.max_budget,
+                max_runtime_minutes=args.minutes,
+                max_instance_ttl_sec=args.minutes * 60,
+            ),
+            max_workers=workers,
+            top_k_checkpoints=len(seeds),
+            mlflow_experiment=metadata["experiment"],
+            mlflow_unique_experiment=False,
+            mlflow_tracking_uri=tracking_uri,
+            artifact_location=str(output / "mlflow_artifacts"),
+            state_db_path=output / "router_state.db",
+        )
+        study = optuna.create_study(
+            study_name=metadata["experiment"], pruner=optuna.pruners.NopPruner()
+        )
+        for seed in seeds:
+            study.enqueue_trial({"seed": seed})
+
+        def trial_params(trial: optuna.Trial) -> dict[str, Any]:
+            return {
+                "seed": trial.suggest_categorical("seed", seeds),
+                "config": config_rel,
+                "campaign_id": metadata["campaign_id"],
+                "commit": revision,
+                "require_cuda": cloud,
+            }
+
+        job_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        summary = pool.optimize(study, "scripts.run_gpu_router_campaign:train_seed", len(seeds), trial_params)
+        logging.info("GPU Router result: %s", summary)
+    return collect(output, metadata, config_path)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--provider", choices=("local", "vastai"), default="local")
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--mnist-root", type=Path, default=REPO_ROOT / "data" / "MNIST")
+    parser.add_argument("--cpu-threads", type=int, default=2)
+    parser.add_argument("--ssh-key", type=Path, default=Path("~/.ssh/vastai_ed25519"))
+    parser.add_argument("--max-dph", type=float, default=0.40)
+    parser.add_argument("--max-budget", type=float, default=3.0)
+    parser.add_argument("--minutes", type=int, default=45)
+    parser.add_argument("--collect-only", action="store_true")
+    args = parser.parse_args()
+    if min(args.workers, args.cpu_threads, args.minutes, args.max_dph, args.max_budget) <= 0:
+        parser.error("Worker, thread, runtime, rate, and budget limits must be positive")
+    logging.basicConfig(level=logging.INFO)
+    print(submit(args))
+
+
+if __name__ == "__main__":
+    main()

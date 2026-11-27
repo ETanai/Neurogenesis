@@ -1,4 +1,6 @@
 from typing import Any, Sequence, Tuple, Union
+import hashlib
+import json
 
 import pytorch_lightning as pl
 import torch
@@ -63,32 +65,90 @@ class MNISTDataModule(pl.LightningDataModule):
         data_dir: str = "./data",
         classes: Sequence[int] | None = None,
         device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+        validation_fraction: float = 0.0,
+        split_seed: int = 20260819,
+        test_during_training: bool = True,
     ):
         super().__init__()
         # preserve signature params
         self.save_hyperparameters()
 
+    @staticmethod
+    def _hash_indices(indices: Sequence[int]) -> str:
+        payload = json.dumps([int(i) for i in indices], separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
     def setup(self, stage: Any = None) -> None:
         # load full datasets into RAM
         self.full_train = _MemMNIST(train=True, data_dir=self.hparams.data_dir)
-        self.full_val = _MemMNIST(train=False, data_dir=self.hparams.data_dir)
+        self.full_test = _MemMNIST(train=False, data_dir=self.hparams.data_dir)
         self.train_ds = self.full_train.source
-        self.val_ds = self.full_val.source
 
-        # dynamic samplers over full sets
-        train_idxs = list(range(len(self.full_train)))
-        val_idxs = list(range(len(self.full_val)))
+        val_frac = float(getattr(self.hparams, "validation_fraction", 0.0) or 0.0)
+        split_seed = int(getattr(self.hparams, "split_seed", 20260819) or 20260819)
+        test_during_training = bool(getattr(self.hparams, "test_during_training", True))
+
+        if not test_during_training and val_frac <= 0.0:
+            raise ValueError(
+                "test_during_training=False requires validation_fraction in (0, 1) "
+                "so the validation split does not alias the sealed official test set."
+            )
+
+        if val_frac > 0.0:
+            if not (0.0 < val_frac < 1.0):
+                raise ValueError(f"validation_fraction must be in (0, 1), got {val_frac}")
+            # Stratified deterministic train/val split carved from full_train
+            self.full_val = self.full_train
+            self.val_ds = self.full_train.source
+            g = torch.Generator().manual_seed(split_seed)
+            train_idxs: list[int] = []
+            val_idxs: list[int] = []
+            unique_classes = sorted(int(c) for c in torch.unique(self.full_train.targets).tolist())
+            for cls in unique_classes:
+                cls_idxs = (self.full_train.targets == cls).nonzero(as_tuple=True)[0]
+                n_cls = int(cls_idxs.numel())
+                perm = torch.randperm(n_cls, generator=g)
+                shuffled = cls_idxs[perm].tolist()
+                n_val = max(1, int(round(n_cls * val_frac))) if n_cls > 1 else 0
+                val_idxs.extend(shuffled[:n_val])
+                train_idxs.extend(shuffled[n_val:])
+            train_idxs.sort()
+            val_idxs.sort()
+        else:
+            self.full_val = self.full_test
+            self.val_ds = self.full_test.source
+            train_idxs = list(range(len(self.full_train)))
+            val_idxs = list(range(len(self.full_val)))
+
+        test_idxs = list(range(len(self.full_test)))
 
         # optional global class filter
         if self.hparams.classes is not None:
             cls = torch.as_tensor(self.hparams.classes)
-            mask = torch.isin(self.full_train.targets, cls)
-            train_idxs = mask.nonzero(as_tuple=True)[0].tolist()
-            mask = torch.isin(self.full_val.targets, cls)
-            val_idxs = mask.nonzero(as_tuple=True)[0].tolist()
+            train_mask = torch.isin(self.full_train.targets, cls)
+            allowed_train = set(train_mask.nonzero(as_tuple=True)[0].tolist())
+            train_idxs = [idx for idx in train_idxs if idx in allowed_train]
+
+            val_mask = torch.isin(self.full_val.targets, cls)
+            allowed_val = set(val_mask.nonzero(as_tuple=True)[0].tolist())
+            val_idxs = [idx for idx in val_idxs if idx in allowed_val]
+
+            test_mask = torch.isin(self.full_test.targets, cls)
+            allowed_test = set(test_mask.nonzero(as_tuple=True)[0].tolist())
+            test_idxs = [idx for idx in test_idxs if idx in allowed_test]
+
+        self._split_indices: dict[str, list[int]] = {
+            "train": list(train_idxs),
+            "val": list(val_idxs),
+            "test": list(test_idxs),
+        }
+        self._split_index_sets: dict[str, set[int]] = {
+            k: set(v) for k, v in self._split_indices.items()
+        }
 
         self.train_sampler = _ListSampler(train_idxs)
         self.val_sampler = _ListSampler(val_idxs)
+        self.test_sampler = _ListSampler(test_idxs)
 
         # persistent single loaders
         self._train_loader = DataLoader(
@@ -105,6 +165,47 @@ class MNISTDataModule(pl.LightningDataModule):
             num_workers=0,
             pin_memory=True,
         )
+        self._test_loader = DataLoader(
+            self.full_test,
+            batch_size=self.hparams.batch_size,
+            sampler=self.test_sampler,
+            num_workers=0,
+            pin_memory=True,
+        )
+
+    def _resolve_split_dataset(self, split: str, *, allow_sealed_test: bool = False) -> tuple[_MemMNIST, set[int]]:
+        if split == "train":
+            return self.full_train, self._split_index_sets["train"]
+        if split == "val":
+            return self.full_val, self._split_index_sets["val"]
+        if split == "test":
+            if not allow_sealed_test and not bool(getattr(self.hparams, "test_during_training", True)):
+                raise RuntimeError(
+                    "Access to the official 'test' split is disabled during training "
+                    "(test_during_training=False). Use evaluate_replication_test.py with allow_sealed_test=True."
+                )
+            return self.full_test, self._split_index_sets["test"]
+        raise ValueError(f"Unknown split {split!r}; expected 'train', 'val', or 'test'.")
+
+    def dataset_manifest(self) -> dict[str, Any]:
+        """Return deterministic split hashes and per-class counts for dataset_manifest.json."""
+        per_class_counts: dict[str, dict[str, int]] = {}
+        for split_name, ds in (("train", self.full_train), ("val", self.full_val), ("test", self.full_test)):
+            allowed = self._split_indices[split_name]
+            targets = ds.targets[allowed] if allowed else torch.empty(0, dtype=torch.long)
+            counts: dict[str, int] = {}
+            for cls in sorted(int(c) for c in torch.unique(targets).tolist()):
+                counts[str(cls)] = int((targets == cls).sum().item())
+            per_class_counts[split_name] = counts
+        return {
+            "dataset": "mnist",
+            "validation_fraction": float(getattr(self.hparams, "validation_fraction", 0.0) or 0.0),
+            "split_seed": int(getattr(self.hparams, "split_seed", 20260819) or 20260819),
+            "test_during_training": bool(getattr(self.hparams, "test_during_training", True)),
+            "split_counts": {k: len(v) for k, v in self._split_indices.items()},
+            "split_sha256": {k: self._hash_indices(v) for k, v in self._split_indices.items()},
+            "per_class_counts": per_class_counts,
+        }
 
     def train_dataloader(self) -> DataLoader:
         return self._train_loader
@@ -112,32 +213,46 @@ class MNISTDataModule(pl.LightningDataModule):
     def val_dataloader(self) -> DataLoader:
         return self._val_loader
 
+    def test_dataloader(self, *, allow_sealed_test: bool = False) -> DataLoader:
+        self._resolve_split_dataset("test", allow_sealed_test=allow_sealed_test)
+        return self._test_loader
+
     def get_class_dataloader(self, class_id: int) -> DataLoader:
-        """Switch to only that digit class."""
-        idxs = (self.full_train.targets == class_id).nonzero(as_tuple=True)[0]
+        """Switch to only that digit class within the train split."""
+        allowed = self._split_index_sets["train"]
+        all_idxs = (self.full_train.targets == class_id).nonzero(as_tuple=True)[0].tolist()
+        idxs = [idx for idx in all_idxs if idx in allowed]
         self.train_sampler.set(idxs)
         return self._train_loader
 
     def get_combined_dataloader(self, class_ids: Sequence[int]) -> DataLoader:
-        """Switch to multiple classes."""
+        """Switch to multiple classes within the train split."""
+        allowed = self._split_index_sets["train"]
         cls = torch.as_tensor(list(class_ids))
         mask = torch.isin(self.full_train.targets, cls)
-        idxs = mask.nonzero(as_tuple=True)[0]
+        all_idxs = mask.nonzero(as_tuple=True)[0].tolist()
+        idxs = [idx for idx in all_idxs if idx in allowed]
         self.train_sampler.set(idxs)
         return self._train_loader
 
-    def get_class_dataset(self, class_id: int, *, split: str = "train") -> Subset:
-        ds = self.full_train if split == "train" else self.full_val
+    def get_class_dataset(
+        self, class_id: int, *, split: str = "train", allow_sealed_test: bool = False
+    ) -> Subset:
+        ds, allowed = self._resolve_split_dataset(split, allow_sealed_test=allow_sealed_test)
         t = ds.targets
-        idxs = (t == class_id).nonzero(as_tuple=True)[0].tolist()
+        all_idxs = (t == class_id).nonzero(as_tuple=True)[0].tolist()
+        idxs = [idx for idx in all_idxs if idx in allowed]
         return Subset(ds, idxs)
 
-    def get_combined_dataset(self, class_ids: Sequence[int], *, split: str = "train") -> Subset:
-        ds = self.full_train if split == "train" else self.full_val
+    def get_combined_dataset(
+        self, class_ids: Sequence[int], *, split: str = "train", allow_sealed_test: bool = False
+    ) -> Subset:
+        ds, allowed = self._resolve_split_dataset(split, allow_sealed_test=allow_sealed_test)
         cls = torch.as_tensor(list(class_ids))
         t = ds.targets
         mask = torch.isin(t, cls)
-        idxs = mask.nonzero(as_tuple=True)[0].tolist()
+        all_idxs = mask.nonzero(as_tuple=True)[0].tolist()
+        idxs = [idx for idx in all_idxs if idx in allowed]
         return Subset(ds, idxs)
 
     def make_class_balanced_batch(
@@ -170,8 +285,8 @@ class MNISTDataModule(pl.LightningDataModule):
                 col_group_splits=splits,
             )
         """
-        assert split in {"train", "val"}
-        ds = self.full_train if split == "train" else self.full_val
+        assert split in {"train", "val", "test"}
+        ds, allowed = self._resolve_split_dataset(split)
         targets = ds.targets
         dev = device if device is not None else self.hparams.device
 
@@ -193,7 +308,9 @@ class MNISTDataModule(pl.LightningDataModule):
             _to_tensor = None  # dataset is expected to return tensors
 
         for c in classes:
-            idxs = (targets == int(c)).nonzero(as_tuple=True)[0]
+            all_idxs = (targets == int(c)).nonzero(as_tuple=True)[0].tolist()
+            filtered = [i for i in all_idxs if i in allowed]
+            idxs = torch.tensor(filtered, dtype=torch.long)
             n_avail = idxs.numel()
             if n_avail == 0:
                 raise ValueError(f"No samples found for class {c} in split='{split}'.")

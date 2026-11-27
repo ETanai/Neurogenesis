@@ -1,0 +1,60 @@
+# Predeclared scientific decision rules for the Neurogenesis Deep Learning replication
+# Reference: docs/replication_gap_closure_plan.md
+schema_version: 1
+campaign_family: neurogenesis_replication
+
+unresolved_growth_policy:
+  action: record
+  pair_eligibility: "evaluable_with_recorded_unresolved_count"
+  description: "When an NDL level exhausts its growth budget before reaching the outlier quota, record unresolved_outliers=true and budget_exhausted=true in growth_trajectory.csv and run_manifest.json while completing the curriculum and paired CL control so recurring cap-exhaustion remains visible in the paired confirmatory evidence."
+
+primary_mnist_claim:
+  id: ndl_ir_beats_cl_ir
+  description: "NDL + full-covariance Gaussian intrinsic replay achieves lower final test macro reconstruction MSE than exact endpoint-capacity-matched CL + intrinsic replay."
+  treatment_condition: ndl_intrinsic
+  control_condition: cl_intrinsic
+  primary_endpoint: final_test_macro_mse
+  paired_seeds_required: 10
+  paired_ci_method: "student_t_two_sided_df9"
+  materiality_scale: "relative_delta_over_control_mean"
+  materiality_denominator: "control_mean"
+  materiality_relative_threshold: 0.05
+  missing_pair_policy: "fail_campaign_unless_exploratory"
+  decision_rules:
+    replicated:
+      min_treatment_wins: 8
+      ci95_upper_bound_below: 0.0
+    contradicted:
+      min_control_wins: 8
+      ci95_lower_bound_above_relative_reversal: 0.05
+    unresolved: "Neither replicated nor contradicted directional rule is met."
+
+secondary_mnist_claims:
+  - id: ndl_clean_replay_beats_cl_clean_replay
+    treatment_condition: ndl_dataset_oracle
+    control_condition: cl_dataset_oracle
+    endpoint: final_test_macro_mse
+  - id: ndl_no_replay_reduces_forgetting
+    treatment_condition: ndl_no_replay
+    control_condition: cl_no_replay
+    endpoints:
+      - mean_positive_forgetting
+      - final_test_macro_mse
+  - id: organic_capacity_discovery
+    description: "At least 80% of active growth loops terminate by satisfying the outlier quota rather than exhausting class or stream node allowances."
+    min_active_quota_stop_fraction: 0.80
+  - id: manageable_resource_overhead
+    description: "Training wall time and peak CUDA memory remain within a small constant factor of an endpoint-sized standard autoencoder."
+    endpoints:
+      - wall_seconds
+      - total_update_steps
+      - peak_cuda_allocated_bytes
+      - peak_process_rss_bytes
+
+sd19_promotion_gate:
+  id: sd19_feasibility_to_full_20_order
+  min_paired_seeds: 3
+  min_seed_wins: 2
+  max_mean_ndl_over_cl_macro_mse: 0.95
+  min_seed_win_fraction: 0.6666666666666666
+  max_mean_forgetting_delta: 0.0
