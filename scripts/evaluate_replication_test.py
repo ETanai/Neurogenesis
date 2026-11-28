@@ -57,6 +57,11 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
         raise FileNotFoundError(f"Incomplete run directory for test evaluation: {run_dir}")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if str(manifest.get("run_id") or "") != run_dir.name:
+        raise ValueError(
+            f"Run identity mismatch for directory {run_dir.name}: "
+            f"run_manifest.json run_id={manifest.get('run_id')!r}"
+        )
     if manifest.get("status") != "completed":
         raise ValueError(f"Cannot evaluate non-completed run {run_dir.name} (status={manifest.get('status')!r})")
 
@@ -220,7 +225,7 @@ def evaluate_campaign_test(
     failed_count = int(counts.get("failed", 0))
     pending_count = int(counts.get("pending", 0))
     if (
-        pending_count > 0
+        pending_count != 0
         or expected_total <= 0
         or completed_count != expected_total
         or failed_count > 0
@@ -254,40 +259,116 @@ def evaluate_campaign_test(
                 f"do not match expected_run_ids {sorted(expected_list)}"
             )
 
+    has_frozen_runs_roster = False
     cfg_rel = campaign_manifest.get("config_path")
     if cfg_rel:
         cfg_ref = Path(str(cfg_rel))
         cfg_file = cfg_ref if cfg_ref.is_absolute() else (campaign_dir / cfg_ref)
-        if cfg_file.is_file():
-            rec_camp_sha = campaign_manifest.get("config_sha256")
-            if rec_camp_sha and sha256_file(cfg_file) != rec_camp_sha:
-                raise ValueError(
-                    f"Campaign config SHA-256 mismatch for {cfg_file}: manifest={rec_camp_sha!r}"
-                )
-            spec = OmegaConf.to_container(OmegaConf.load(cfg_file), resolve=True)
-            if isinstance(spec, dict) and isinstance(spec.get("runs"), list) and spec["runs"]:
-                reps = max(int(spec.get("repetitions", 1)), 1)
-                seed_cfg = spec.get("seed", {}) or {}
-                strategy = str(seed_cfg.get("strategy", "sequential")).lower()
-                if strategy != "random":
-                    base_seed = int(seed_cfg.get("base", 42))
-                    frozen_seeds = [base_seed + i for i in range(reps)]
-                    frozen_conds = [str(r.get("name", "run")) for r in spec["runs"]]
-                    frozen_expected = [
-                        f"{cond}_seed_{seed}" for seed in frozen_seeds for cond in frozen_conds
-                    ]
-                    if len(actual_ids) != len(frozen_expected) or set(actual_ids) != set(frozen_expected):
+        if not cfg_file.is_file():
+            raise ValueError(
+                f"Campaign config file referenced by manifest is missing: {cfg_file}"
+            )
+        raw_camp_bytes = cfg_file.read_bytes()
+        rec_camp_sha = campaign_manifest.get("config_sha256")
+        if rec_camp_sha and sha256_bytes(raw_camp_bytes) != rec_camp_sha:
+            raise ValueError(
+                f"Campaign config SHA-256 mismatch for {cfg_file}: manifest={rec_camp_sha!r}"
+            )
+        spec = OmegaConf.to_container(
+            OmegaConf.create(raw_camp_bytes.decode("utf-8")), resolve=True
+        )
+        if isinstance(spec, dict) and isinstance(spec.get("runs"), list) and spec["runs"]:
+            has_frozen_runs_roster = True
+            reps = max(int(spec.get("repetitions", 1)), 1)
+            seed_cfg = spec.get("seed", {}) or {}
+            strategy = str(seed_cfg.get("strategy", "sequential")).lower()
+            frozen_conds = [str(r.get("name", "run")) for r in spec["runs"]]
+            if strategy != "random":
+                base_seed = int(seed_cfg.get("base", 42))
+                frozen_seeds = [base_seed + i for i in range(reps)]
+                frozen_expected = [
+                    f"{cond}_seed_{seed}" for seed in frozen_seeds for cond in frozen_conds
+                ]
+                if len(actual_ids) != len(frozen_expected) or set(actual_ids) != set(frozen_expected):
+                    raise ValueError(
+                        f"Campaign {campaign_dir.name} is incomplete against frozen config "
+                        f"{cfg_file.name}: actual run_ids {sorted(actual_ids)} vs expected {sorted(frozen_expected)}"
+                    )
+            else:
+                if len(actual_ids) != reps * len(frozen_conds):
+                    raise ValueError(
+                        f"Campaign {campaign_dir.name} is incomplete against random-seed config "
+                        f"{cfg_file.name}: expected {reps * len(frozen_conds)} runs, found {len(actual_ids)}"
+                    )
+                conds_by_seed: dict[int, set[str]] = {}
+                expected_cond_set = set(frozen_conds)
+                for rm_entry in manifest_runs:
+                    cond_name = str(rm_entry.get("condition") or "")
+                    seed_raw = rm_entry.get("seed")
+                    if cond_name not in expected_cond_set or seed_raw is None:
                         raise ValueError(
-                            f"Campaign {campaign_dir.name} is incomplete against frozen config "
-                            f"{cfg_file.name}: actual run_ids {sorted(actual_ids)} vs expected {sorted(frozen_expected)}"
+                            f"Invalid condition/seed entry in {campaign_dir.name}: {rm_entry!r}"
                         )
+                    seed_int = int(seed_raw)
+                    if str(rm_entry.get("run_id") or "") != f"{cond_name}_seed_{seed_int}":
+                        raise ValueError(
+                            f"Run ID mismatch in {campaign_dir.name}: {rm_entry!r}"
+                        )
+                    conds_by_seed.setdefault(seed_int, set()).add(cond_name)
+                if len(conds_by_seed) != reps or any(
+                    seen != expected_cond_set for seen in conds_by_seed.values()
+                ):
+                    raise ValueError(
+                        f"Campaign {campaign_dir.name} has incomplete seed/condition coverage "
+                        f"against frozen config {cfg_file.name}"
+                    )
+
+    if expected_ids is None and not has_frozen_runs_roster:
+        raise ValueError(
+            f"Campaign {campaign_dir.name} lacks verifiable expected_run_ids or frozen config runs roster."
+        )
+
+    expected_campaign_id = str(campaign_manifest.get("campaign_id") or "")
+    preflight_dirs: list[Path] = []
+    for rm_entry in manifest_runs:
+        run_id = str(rm_entry.get("run_id") or "").strip()
+        run_dir = campaign_dir / run_id
+        manifest_file = run_dir / "run_manifest.json"
+        config_file = run_dir / "resolved_config.yaml"
+        ckpt_file = run_dir / "checkpoints" / "final.pt"
+        if not manifest_file.is_file() or not config_file.is_file() or not ckpt_file.is_file():
+            raise FileNotFoundError(f"Incomplete run directory for test evaluation: {run_dir}")
+        rm = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if rm.get("status") != "completed":
+            raise ValueError(
+                f"Cannot evaluate non-completed run {run_id} (status={rm.get('status')!r})"
+            )
+        if str(rm.get("run_id") or "") != run_id:
+            raise ValueError(
+                f"Run identity mismatch for {run_id}: manifest run_id={rm.get('run_id')!r}"
+            )
+        if rm_entry.get("condition") is not None and str(rm.get("condition") or "") != str(rm_entry["condition"]):
+            raise ValueError(
+                f"Condition mismatch for {run_id}: roster={rm_entry['condition']!r} vs manifest={rm.get('condition')!r}"
+            )
+        if rm_entry.get("seed") is not None and int(rm.get("seed", -1)) != int(rm_entry["seed"]):
+            raise ValueError(
+                f"Seed mismatch for {run_id}: roster={rm_entry['seed']!r} vs manifest={rm.get('seed')!r}"
+            )
+        if expected_campaign_id and str(rm.get("campaign_id") or "") != expected_campaign_id:
+            raise ValueError(
+                f"Campaign ID mismatch for {run_id}: expected {expected_campaign_id!r}, got {rm.get('campaign_id')!r}"
+            )
+        rec_ckpt_sha = ((rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
+        if not rec_ckpt_sha or rec_ckpt_sha != sha256_file(ckpt_file):
+            raise ValueError(f"Final checkpoint SHA-256 mismatch for {run_id}")
+        rec_cfg_sha = rm.get("config_sha256")
+        if not rec_cfg_sha or rec_cfg_sha != sha256_file(config_file):
+            raise ValueError(f"Resolved config SHA-256 mismatch for {run_id}")
+        preflight_dirs.append(run_dir)
 
     all_rows: list[dict[str, Any]] = []
-    for rm_entry in manifest_runs:
-        run_id = str(rm_entry.get("run_id", ""))
-        run_dir = campaign_dir / run_id
-        if not (run_dir / "run_manifest.json").is_file():
-            raise FileNotFoundError(f"Missing run_manifest.json for expected run {run_id}")
+    for run_dir in preflight_dirs:
         all_rows.extend(evaluate_run_on_test(run_dir))
 
     if not all_rows:

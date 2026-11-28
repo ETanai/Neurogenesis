@@ -66,16 +66,19 @@ class _SplitDecoderAdamW(AdamW):
                     weight.grad.zero_()
 
     def step(self, closure=None):
+        base_step = AdamW.step
+        while getattr(base_step, "hooked", False):
+            base_step = base_step.__wrapped__
         if closure is not None:
             def _wrapped_closure():
                 loss = closure()
                 self._sync_grads_to_shadows()
                 return loss
 
-            result = super().step(_wrapped_closure)
+            result = base_step(self, _wrapped_closure)
         else:
             self._sync_grads_to_shadows()
-            result = super().step()
+            result = base_step(self)
         self._copy_shadows_to_weights()
         return result
 

@@ -650,6 +650,37 @@ def test_plasticity_split_decoder_matches_reference_adamw_and_supports_closure()
     torch.testing.assert_close(dec_c.weight_mature, torch.cat([ref2_dec_old, ref2_dec_new], dim=1))
     torch.testing.assert_close(dec_c.bias_mature, ref2_dec_b)
 
+    # Step hooks must fire exactly once per step and post-hook must see synced weights
+    hook_events: list[str] = []
+    post_weights: list[torch.Tensor] = []
+
+    def _pre(_opt, _args, _kwargs):
+        hook_events.append("pre")
+
+    def _post(_opt, _args, _kwargs):
+        hook_events.append("post")
+        post_weights.append(dec_c.weight_mature.detach().clone())
+
+    h_pre = opt_c.register_step_pre_hook(_pre)
+    h_post = opt_c.register_step_post_hook(_post)
+    try:
+        before_hook_w = dec_c.weight_mature.detach().clone()
+        opt_c.step(_closure)
+        ref2_opt.step(_ref_closure)
+        assert hook_events == ["pre", "post"]
+        assert not torch.equal(post_weights[-1], before_hook_w)
+
+        hook_events.clear()
+        opt_c.step()
+        ref2_opt.step()
+        assert hook_events == ["pre", "post"]
+    finally:
+        h_pre.remove()
+        h_post.remove()
+
+    torch.testing.assert_close(dec_c.weight_mature, torch.cat([ref2_dec_old, ref2_dec_new], dim=1))
+    torch.testing.assert_close(dec_c.bias_mature, ref2_dec_b)
+
     # 3) old_in == 0 multi-step parity (all decoder mature columns belong to newly added nodes)
     ae_all_new = NGAutoEncoder(
         input_dim=6,

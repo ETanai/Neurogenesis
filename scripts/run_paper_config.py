@@ -530,7 +530,7 @@ def run_from_config(
             _apply_experiment_model_overrides(cfg)
             _apply_control_model_overrides(cfg)
             inc_ckpt = cfg.training.get("incremental_checkpoint", None)
-            if inc_ckpt and Path(str(inc_ckpt)).is_file():
+            if inc_ckpt and Path(str(inc_ckpt)).expanduser().resolve().is_file():
                 _, resume_payload = _read_incremental_checkpoint(inc_ckpt, cfg)
                 if isinstance(resume_payload, Mapping) and resume_payload.get("hidden_sizes"):
                     with open_dict(cfg):
@@ -588,28 +588,34 @@ def run_from_config(
                         raise ValueError(
                             f"Cannot resume {run_id}: cached final.pt missing or SHA-256 mismatch."
                         )
-                    rec_splits = (cached_rm.get("dataset_manifest") or {}).get("split_sha256")
-                    if rec_splits:
-                        data_key = (
-                            str(cfg.data.get("name", "")),
-                            str(cfg.data.get("data_dir", "")),
-                            cfg.data.get("validation_fraction"),
-                            cfg.data.get("split_seed"),
-                            bool(cfg.data.get("test_during_training", True)),
+                    data_key = json.dumps(
+                        {
+                            "data": OmegaConf.to_container(cfg.data, resolve=True),
+                            "input_dim": int(cfg.model.input_dim),
+                        },
+                        sort_keys=True,
+                        default=str,
+                    )
+                    if data_key not in live_splits_cache:
+                        dm = _instantiate_datamodule(cfg.data, cfg.model)
+                        live_splits_cache[data_key] = (
+                            dm.dataset_manifest().get("split_sha256")
+                            if hasattr(dm, "dataset_manifest")
+                            else None
                         )
-                        if data_key not in live_splits_cache:
-                            dm = _instantiate_datamodule(cfg.data, cfg.model)
-                            live_splits_cache[data_key] = (
-                                dm.dataset_manifest().get("split_sha256")
-                                if hasattr(dm, "dataset_manifest")
-                                else None
-                            )
-                        live_splits = live_splits_cache[data_key]
-                        if live_splits != rec_splits:
+                    live_splits = live_splits_cache[data_key]
+                    rec_splits = (cached_rm.get("dataset_manifest") or {}).get("split_sha256")
+                    if live_splits:
+                        if not rec_splits or live_splits != rec_splits:
                             raise ValueError(
                                 f"Cannot resume {run_id}: live dataset split_sha256 {live_splits} "
                                 f"does not match cached {rec_splits}."
                             )
+                    elif rec_splits:
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached dataset split_sha256 {rec_splits} "
+                            "could not be verified against live datamodule."
+                        )
                     completed_sizes[run_name] = [int(w) for w in cached_rm.get("final_widths", [])]
                     completed_manifests[run_name] = cached_rm
                     run_manifests.append(cached_rm)

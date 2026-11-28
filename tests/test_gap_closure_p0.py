@@ -271,8 +271,9 @@ def test_local_artifact_writer_failure_registry_and_standalone_export(
         campaign_id="smoke_campaign",
         config_path=cfg_file,
         run_manifests=[rm_ndl, rm_cl],
+        expected_run_ids=["ndl_no_replay_seed_100", "cl_no_replay_seed_100"],
     )
-    assert cm["counts"] == {"completed": 2, "failed": 0, "total": 2}
+    assert cm["counts"] == {"completed": 2, "failed": 0, "pending": 0, "total": 2}
 
     # Sealed final test evaluation
     test_csv = evaluate_campaign_test(campaign_dir)
@@ -824,6 +825,30 @@ def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path)
         w.writerow(bad_unres)
     with pytest.raises(ValueError, match="unresolved_outliers"):
         analyze(campaign)
+
+    # Blank terminal allowed_outliers on multi-round loop must fail (no fallback to first row)
+    bad_term_allowed = _row("ndl_intrinsic_seed_100", 1, 2, 15, 8, 1, "outlier_quota_reached", False)
+    bad_term_allowed["allowed_outliers"] = ""
+    with primary_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_intrinsic_seed_100", 0, 0, 5, 5, 0, "outlier_quota_reached", False))
+        w.writerow(_row("ndl_intrinsic_seed_100", 1, 1, 30, 15, 1, "outlier_quota_reached", False))
+        w.writerow(bad_term_allowed)
+    with pytest.raises(ValueError, match="Malformed numeric growth field"):
+        analyze(campaign)
+
+    # Malformed earlier-round booleans must fail even if terminal row is well-formed
+    bad_early_bool = _row("ndl_intrinsic_seed_100", 1, 1, 30, 15, 1, "outlier_quota_reached", False)
+    bad_early_bool["budget_exhausted"] = "maybe"
+    with primary_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_intrinsic_seed_100", 0, 0, 5, 5, 0, "outlier_quota_reached", False))
+        w.writerow(bad_early_bool)
+        w.writerow(_row("ndl_intrinsic_seed_100", 1, 2, 15, 8, 1, "outlier_quota_reached", False))
+    with pytest.raises(ValueError, match="budget_exhausted"):
+        analyze(campaign)
     primary_csv.write_text(primary_saved, encoding="utf-8")
 
     from scripts.analyze_replication_campaign import _organic_growth_summary
@@ -979,9 +1004,10 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
         source_git={"git_commit": "commit_aaa", "git_dirty": False},
     )
 
-    # Changed live dataset split hash must be rejected rather than mixing splits on resume
+    # Changed live dataset split hash or missing recorded split hash must reject on resume
     rm_path = out_dir / "cl_no_replay_seed_100" / "run_manifest.json"
     rm_obj = json.loads(rm_path.read_text(encoding="utf-8"))
+    orig_splits = dict(rm_obj["dataset_manifest"]["split_sha256"])
     rm_obj["dataset_manifest"]["split_sha256"] = {"train": "changed", "val": "changed", "test": "changed"}
     rm_path.write_text(json.dumps(rm_obj), encoding="utf-8")
     with pytest.raises(ValueError, match="live dataset split_sha256"):
@@ -991,6 +1017,17 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
             resume=True,
             source_git={"git_commit": "commit_aaa", "git_dirty": False},
         )
+    rm_obj["dataset_manifest"] = {}
+    rm_path.write_text(json.dumps(rm_obj), encoding="utf-8")
+    with pytest.raises(ValueError, match="live dataset split_sha256"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_aaa", "git_dirty": False},
+        )
+    rm_obj["dataset_manifest"] = {"split_sha256": orig_splits}
+    rm_path.write_text(json.dumps(rm_obj), encoding="utf-8")
 
 
 def test_run_paper_config_resume_handles_incremental_checkpoint_grown_widths(
@@ -1000,6 +1037,8 @@ def test_run_paper_config_resume_handles_incremental_checkpoint_grown_widths(
     import yaml
 
     from models.ng_autoencoder import NGAutoEncoder
+
+    monkeypatch.setenv("HOME", str(tmp_path))
 
     # Save a standalone grown incremental checkpoint matching MNIST base classes [1, 7]
     ckpt_path = tmp_path / "grown_base.pt"
@@ -1053,7 +1092,7 @@ def test_run_paper_config_resume_handles_incremental_checkpoint_grown_widths(
                     "experiment.incremental_train_limit_per_class=4",
                     "experiment.regime=cl",
                     "replay.enabled=false",
-                    f"training.incremental_checkpoint={ckpt_path.as_posix()}",
+                    'training.incremental_checkpoint="~/grown_base.pt"',
                     "training.pretrain_epochs=1",
                     "training.incremental_epochs=1",
                     "logging.mlflow.enabled=false",
@@ -1083,8 +1122,14 @@ def test_run_paper_config_resume_handles_incremental_checkpoint_grown_widths(
     )
 
 
-def test_evaluate_campaign_test_rejects_partial_campaign(tmp_path: Path, patched_mnist):
+def test_evaluate_campaign_test_rejects_partial_campaign(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import shutil
     import yaml
+
+    import scripts.evaluate_replication_test as eval_mod
+    from utils.replication_artifacts import sha256_file
 
     out_dir = tmp_path / "partial_eval"
     cfg_path = tmp_path / "mini_two_conds.yaml"
@@ -1141,13 +1186,20 @@ def test_evaluate_campaign_test_rejects_partial_campaign(tmp_path: Path, patched
     local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
 
     # 1) Partial manifest produced with expected_run_ids / pending count must fail
-    update_campaign_manifest(
+    cm_partial = update_campaign_manifest(
         campaign_dir=out_dir,
         campaign_id="partial_eval",
         config_path=local_cfg,
         run_manifests=[rm1],
         expected_run_ids=["cl_no_replay_seed_100", "cl_no_replay_b_seed_100"],
     )
+    with pytest.raises(ValueError, match="incomplete or has failed runs"):
+        evaluate_campaign_test(out_dir)
+
+    # Negative pending count must also fail
+    cm_neg = dict(cm_partial)
+    cm_neg["counts"] = {"completed": 1, "failed": 0, "pending": -1, "total": 1}
+    (out_dir / "campaign_manifest.json").write_text(json.dumps(cm_neg), encoding="utf-8")
     with pytest.raises(ValueError, match="incomplete or has failed runs"):
         evaluate_campaign_test(out_dir)
 
@@ -1160,6 +1212,63 @@ def test_evaluate_campaign_test_rejects_partial_campaign(tmp_path: Path, patched
     )
     with pytest.raises(ValueError, match="incomplete against frozen config"):
         evaluate_campaign_test(out_dir)
+
+    # 3) Random-seed config with repetitions=2 and only 1 seed present must fail
+    rand_cfg = dict(cfg_data)
+    rand_cfg["repetitions"] = 2
+    rand_cfg["seed"] = {"base": 100, "strategy": "random"}
+    local_cfg.write_text(yaml.safe_dump(rand_cfg, sort_keys=False), encoding="utf-8")
+    update_campaign_manifest(
+        campaign_dir=out_dir,
+        campaign_id="partial_eval",
+        config_path=local_cfg,
+        run_manifests=[rm1],
+    )
+    with pytest.raises(ValueError, match="incomplete against random-seed config"):
+        evaluate_campaign_test(out_dir)
+
+    # 4) Missing referenced campaign config YAML must fail rather than skipping roster check
+    local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+    update_campaign_manifest(
+        campaign_dir=out_dir,
+        campaign_id="partial_eval",
+        config_path=local_cfg,
+        run_manifests=[rm1],
+    )
+    local_cfg.unlink()
+    with pytest.raises(ValueError, match="Campaign config file referenced by manifest is missing"):
+        evaluate_campaign_test(out_dir)
+
+    # 5) Preflight must reject copied/mismatched 2nd run BEFORE evaluating run 1 on test split
+    eval_calls: list[Path] = []
+    monkeypatch.setattr(
+        eval_mod,
+        "evaluate_run_on_test",
+        lambda path, **kw: (eval_calls.append(path), [])[1],
+    )
+    local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+    run2_dir = out_dir / "cl_no_replay_b_seed_100"
+    shutil.copytree(run1_dir, run2_dir)
+    rm2_fake = dict(rm1, run_id="cl_no_replay_b_seed_100", condition="cl_no_replay_b")
+    (out_dir / "campaign_manifest.json").write_text(
+        json.dumps(
+            {
+                "campaign_id": "partial_eval",
+                "config_path": "campaign_config.yaml",
+                "config_sha256": sha256_file(local_cfg),
+                "counts": {"completed": 2, "failed": 0, "pending": 0, "total": 2},
+                "expected_run_ids": ["cl_no_replay_seed_100", "cl_no_replay_b_seed_100"],
+                "runs": [
+                    {"run_id": rm1["run_id"], "condition": rm1["condition"], "seed": rm1["seed"], "status": "completed"},
+                    {"run_id": rm2_fake["run_id"], "condition": rm2_fake["condition"], "seed": rm2_fake["seed"], "status": "completed"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Run identity mismatch"):
+        evaluate_campaign_test(out_dir)
+    assert eval_calls == []
 
 
 def test_diagnostic_ir_logging_preserves_training_rng(tmp_path: Path):
@@ -1469,6 +1578,7 @@ def test_run_from_config_resets_cuda_peak_memory_between_conditions(
     cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
 
     reset_calls: list[tuple[int, ...]] = []
+    empty_cache_calls: list[int] = []
     peak_seq = iter([1111, 2222])
     current_peak = {"alloc": 0, "resv": 0}
     cuda_flag = {"on": True}
@@ -1479,11 +1589,14 @@ def test_run_from_config_resets_cuda_peak_memory_between_conditions(
         current_peak["alloc"] = val
         current_peak["resv"] = val * 2
 
+    def _fake_empty_cache():
+        empty_cache_calls.append(1)
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_flag["on"])
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda *_args, **_kwargs: "MockGPU")
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _fake_empty_cache)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", _fake_reset)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *args, **kwargs: current_peak["alloc"])
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda *args, **kwargs: current_peak["resv"])
@@ -1506,16 +1619,18 @@ def test_run_from_config_resets_cuda_peak_memory_between_conditions(
 
     monkeypatch.setattr(rpc, "run", _run_with_real_cpu)
 
-    # 1) CPU-explicit run must not reset or record CUDA peak stats even when a GPU is visible
+    # 1) CPU-explicit run must not reset, empty CUDA cache, or record CUDA peak stats even when a GPU is visible
     run_from_config(cfg_path, output_dir=out_cpu, resume=False, device="cpu")
     assert reset_calls == []
+    assert empty_cache_calls == []
     cpu_m0 = json.loads((out_cpu / "cl_no_replay_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
     assert cpu_m0["peak_cuda_allocated_bytes"] is None
     assert cpu_m0["peak_cuda_reserved_bytes"] is None
 
-    # 2) Auto/CUDA-targeted run must reset peak stats between conditions and log separate peaks
+    # 2) Auto/CUDA-targeted run must reset peak stats and flush cache between conditions
     run_from_config(cfg_path, output_dir=out_cuda, resume=False, device="auto")
     assert reset_calls == [(0,), (0,)]
+    assert len(empty_cache_calls) >= 2
     m0 = json.loads((out_cuda / "cl_no_replay_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
     m1 = json.loads((out_cuda / "cl_no_replay_b_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
     assert m0["peak_cuda_allocated_bytes"] == 1111

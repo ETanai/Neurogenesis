@@ -195,28 +195,39 @@ def _organic_growth_summary(
         run_ids: set[str] = set()
         for (run_id, class_id, _depth), loop_rows in loops_map.items():
             run_ids.add(run_id)
-            ordered = sorted(loop_rows, key=lambda r: int(r["round"]))
-            first, last = ordered[0], ordered[-1]
-            initial_outliers = int(str(first.get("initial_outliers", "")).strip())
-            allowed_str = str(
-                last.get("allowed_outliers") or first.get("allowed_outliers") or ""
-            ).strip()
-            if not allowed_str:
-                raise ValueError(
-                    f"Missing allowed_outliers in growth_trajectory.csv for {run_id}"
+            validated_rows: list[tuple[int, int, int, int, int, bool, bool]] = []
+            for row in loop_rows:
+                try:
+                    r_idx = int(str(row.get("round", "")).strip())
+                    r_init = int(str(row.get("initial_outliers", "")).strip())
+                    r_final = int(str(row.get("final_outliers", "")).strip())
+                    r_allowed = int(str(row.get("allowed_outliers", "")).strip())
+                    r_accepted = int(str(row.get("nodes_accepted", "")).strip())
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Malformed numeric growth field in growth_trajectory.csv for {run_id}: {exc}"
+                    ) from exc
+                r_unres = _parse_csv_bool(
+                    row.get("unresolved_outliers"),
+                    field="unresolved_outliers",
+                    run_id=run_id,
                 )
-            allowed_outliers = int(allowed_str)
-            nodes_accepted = sum(int(r["nodes_accepted"]) for r in ordered)
-            unresolved = _parse_csv_bool(
-                last.get("unresolved_outliers"),
-                field="unresolved_outliers",
-                run_id=run_id,
-            )
-            budget_exhausted = _parse_csv_bool(
-                last.get("budget_exhausted"),
-                field="budget_exhausted",
-                run_id=run_id,
-            )
+                r_budget = _parse_csv_bool(
+                    row.get("budget_exhausted"),
+                    field="budget_exhausted",
+                    run_id=run_id,
+                )
+                validated_rows.append(
+                    (r_idx, r_init, r_final, r_allowed, r_accepted, r_unres, r_budget)
+                )
+            validated_rows.sort(key=lambda item: item[0])
+            first_row = validated_rows[0]
+            last_row = validated_rows[-1]
+            initial_outliers = first_row[1]
+            allowed_outliers = last_row[3]
+            nodes_accepted = sum(item[4] for item in validated_rows)
+            unresolved = last_row[5]
+            budget_exhausted = last_row[6]
             had_demand = (initial_outliers > allowed_outliers) or (nodes_accepted > 0)
             if not had_demand:
                 outcome = "no_demand"
