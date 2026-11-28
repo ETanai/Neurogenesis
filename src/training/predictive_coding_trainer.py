@@ -267,9 +267,11 @@ class PredictiveCodingTrainer(IncrementalTrainer):
         self.ae.train()
         self.ae.set_requires_grad(freeze_old=False)
         optimizer = self._ensure_optimizer()
-
-        if self.ir is not None:
-            self.ir.fit(loader)
+        eligible_classes = (
+            [int(cls) for cls in self.ir.available_classes() if int(cls) != int(class_id)]
+            if self.ir is not None
+            else None
+        )
 
         history: dict[str, list[float]] = {
             "train_loss": [],
@@ -280,7 +282,9 @@ class PredictiveCodingTrainer(IncrementalTrainer):
             batch_results: list[dict[str, float]] = []
             for images, _ in loader:
                 images = images.to(self.device, non_blocking=True)
-                mixed = self._augment_with_replay(images)
+                mixed = self._augment_with_replay(
+                    images, eligible_classes=eligible_classes
+                )
                 batch_results.append(self.train_batch(mixed, optimizer))
             for key in history:
                 value = (
@@ -311,7 +315,9 @@ class PredictiveCodingTrainer(IncrementalTrainer):
                 epoch_losses = []
                 for images, _ in loader:
                     images = images.to(self.device, non_blocking=True)
-                    mixed = self._augment_with_replay(images)
+                    mixed = self._augment_with_replay(
+                        images, eligible_classes=eligible_classes
+                    )
                     target = mixed.view(mixed.size(0), -1)
                     loss = F.mse_loss(self.ae(mixed)["recon"], target)
                     consolidation_optimizer.zero_grad(set_to_none=True)
@@ -336,7 +342,7 @@ class PredictiveCodingTrainer(IncrementalTrainer):
             "plasticity_factor_max": max(float(value.max().item()) for value in factors),
             "consolidation_loss": consolidation_losses,
         }
-        if self.ir is not None:
+        if self.ir is not None and self.fit_replay_after_class:
             self.ir.fit(loader)
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Dict, Iterable, Optional
 
@@ -74,7 +75,61 @@ class IntrinsicReplay:
         # Will hold per-class: {"class_id": {"mean": (d,), "L": (d,d)}}
         self.stats: Dict[int, Dict[str, torch.Tensor]] = {}
         self._class_weights: Dict[int, float] = {}
+        self.generated_counts: Dict[int, int] = {}
+        self.diagnostic_generated_counts: Dict[int, int] = {}
         self.latent_dim = self._infer_encoder_latent_dim()
+
+    def _record_generated(self, cls: int, count: int, counter: str = "train") -> None:
+        mode = str(counter or "train").lower()
+        if mode == "train":
+            target = self.generated_counts
+        elif mode == "diagnostic":
+            target = self.diagnostic_generated_counts
+        elif mode == "none":
+            return
+        else:
+            raise ValueError(
+                f"Unknown generated counter {counter!r}. Expected 'train', 'diagnostic', or 'none'."
+            )
+        target[int(cls)] = int(target.get(int(cls), 0)) + int(count)
+
+    def snapshot_for_stabilization(self) -> "IntrinsicReplay":
+        """Freeze current encoder/decoder and class stats before level growth."""
+        frozen_encoder = copy.deepcopy(self.encoder).eval().to(self.device)
+        frozen_decoder = copy.deepcopy(self.decoder).eval().to(self.device)
+        for param in frozen_encoder.parameters():
+            param.requires_grad_(False)
+        for param in frozen_decoder.parameters():
+            param.requires_grad_(False)
+
+        snap = IntrinsicReplay(
+            frozen_encoder,
+            frozen_decoder,
+            eps=self.eps,
+            device=self.device,
+            sampling_mode=self.sampling_mode,
+            cov_shrinkage=self.cov_shrinkage,
+            noise_scale=self.noise_scale,
+            filter_mode=self.filter_mode,
+            filter_percentile=self.filter_percentile,
+            filter_max_resample=self.filter_max_resample,
+        )
+        snap.latent_dim = int(self.latent_dim)
+        snap.stats = {
+            int(cls): {
+                key: (
+                    val.detach().clone().to(self.device)
+                    if torch.is_tensor(val)
+                    else copy.deepcopy(val)
+                )
+                for key, val in cls_stats.items()
+            }
+            for cls, cls_stats in self.stats.items()
+        }
+        snap._class_weights = dict(self._class_weights)
+        snap.generated_counts = self.generated_counts
+        snap.diagnostic_generated_counts = self.diagnostic_generated_counts
+        return snap
 
     def _infer_encoder_latent_dim(self) -> int:
         modules = list(self.encoder)
@@ -390,11 +445,32 @@ class IntrinsicReplay:
         n: int,
         *,
         class_weights: Optional[Dict[int, float]] = None,
+        counter: str = "train",
     ) -> torch.Tensor:
         """
         Returns `n` reconstructed images (flattened) via decoder.
         Shape: (n, *) matching decoder output, e.g. (n, 28*28).
         """
+        if not self.stats:
+            raise RuntimeError("No intrinsic replay statistics have been computed yet.")
+        if cls is None:
+            weights = class_weights or self._class_weights
+            if not weights:
+                raise RuntimeError("Class weights are undefined for intrinsic replay sampling.")
+            classes = list(weights.keys())
+            probs = torch.tensor([weights[c] for c in classes], dtype=torch.float, device=self.device)
+            probs = probs / probs.sum()
+            draw = torch.multinomial(probs, num_samples=int(n), replacement=True)
+            latents: list[torch.Tensor] = []
+            for cls_idx, count in zip(*torch.unique(draw, return_counts=True)):
+                cls_val = int(classes[int(cls_idx)])
+                cnt_int = int(count)
+                latents.append(self.sample_latent(cls_val, cnt_int))
+                self._record_generated(cls_val, cnt_int, counter=counter)
+            zs = torch.cat(latents, dim=0)
+            return self.decoder(zs)
+
+        self._record_generated(int(cls), int(n), counter=counter)
         zs = self.sample_latent(cls, n, class_weights=class_weights)  # (n, D)
         recons = self.decoder(zs)  # (n, input_dim)
         return recons
@@ -406,9 +482,12 @@ class IntrinsicReplay:
         n: int,
         *,
         class_weights: Optional[Dict[int, float]] = None,
+        counter: str = "train",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if cls is not None:
-            recons = self.sample_images(int(cls), int(n), class_weights=class_weights)
+            recons = self.sample_images(
+                int(cls), int(n), class_weights=class_weights, counter=counter
+            )
             labels = torch.full((int(n),), int(cls), dtype=torch.long, device=recons.device)
             return recons, labels
 
@@ -426,7 +505,7 @@ class IntrinsicReplay:
         for cls_idx, count in zip(*torch.unique(draw, return_counts=True)):
             cls_value = int(classes[int(cls_idx)])
             count_int = int(count)
-            recons = self.sample_images(cls_value, count_int)
+            recons = self.sample_images(cls_value, count_int, counter=counter)
             images.append(recons)
             labels.append(
                 torch.full((count_int,), cls_value, dtype=torch.long, device=recons.device)
@@ -435,13 +514,18 @@ class IntrinsicReplay:
 
     @torch.no_grad()
     def sample_image_tensors(
-        self, cls: int, n: int, view_shape: Optional[tuple[int, ...]] = None
+        self,
+        cls: int,
+        n: int,
+        view_shape: Optional[tuple[int, ...]] = None,
+        *,
+        counter: str = "train",
     ) -> torch.Tensor:
         """
         Like `sample_images` but reshaped to real image tensors.
         e.g. view_shape=(1,28,28) -> returns (n,1,28,28)
         """
-        recons = self.sample_images(cls, n)
+        recons = self.sample_images(cls, n, counter=counter)
         if view_shape is not None:
             return recons.view(n, *view_shape)
         return recons
@@ -473,6 +557,10 @@ class IntrinsicReplay:
             cond = torch.linalg.cond(cov).item() if cov.numel() > 0 else float("nan")
             summary[int(cls)] = {
                 "count": float(stats.get("count", 0)),
+                "generated_count": float(self.generated_counts.get(int(cls), 0)),
+                "diagnostic_generated_count": float(
+                    self.diagnostic_generated_counts.get(int(cls), 0)
+                ),
                 "latent_var_mean": float(stats.get("latent_var_mean", 0.0)),
                 "cov_condition": float(cond),
                 "sampling_mode": self.sampling_mode,

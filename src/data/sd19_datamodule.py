@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import zipfile
@@ -103,6 +104,10 @@ class SD19DataModule(pl.LightningDataModule):
         offline_resize: bool = True,
         resize_progress_bar: bool = True,
         resize_progress_min_files: int = 500,
+        validation_fraction: Optional[float] = None,
+        test_split: float = 0.1,
+        split_seed: Optional[int] = None,
+        test_during_training: bool = True,
     ):
         if download_url is None:
             download_url = DEFAULT_SD19_URL
@@ -110,13 +115,14 @@ class SD19DataModule(pl.LightningDataModule):
             download_root = str(Path(data_dir).parent)
         super().__init__()
         self.save_hyperparameters()
-        self.index_seed = index_seed
+        self.index_seed = int(split_seed if split_seed is not None else index_seed)
         self.class_to_indices: Dict[int, List[int]] = {}
         self._offline_resize_done = False
         self._offline_resize_enabled = bool(offline_resize)
         self._resize_progress_min_files = max(0, int(resize_progress_min_files))
         self._resize_progress_bar = bool(resize_progress_bar)
-        self._split_index_sets: Dict[str, set] = {"train": set(), "val": set()}
+        self._split_index_sets: Dict[str, set] = {"train": set(), "val": set(), "test": set()}
+        self._split_indices: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
         self._invert_colors = bool(invert_colors)
 
         # define transforms once (will be rebuilt in setup for image_size)
@@ -150,6 +156,7 @@ class SD19DataModule(pl.LightningDataModule):
         max_total: Optional[int] = None,
         seed: Optional[int] = None,
         split: Optional[str] = None,
+        allow_sealed_test: bool = False,
     ) -> List[int]:
         """
         Select indices for given classes with optional per-class and total limits.
@@ -169,9 +176,18 @@ class SD19DataModule(pl.LightningDataModule):
             lst = self.class_to_indices.get(int(c), [])
             if split is not None:
                 split_key = str(split)
+                if (
+                    split_key == "test"
+                    and not allow_sealed_test
+                    and not bool(getattr(self.hparams, "test_during_training", True))
+                ):
+                    raise RuntimeError(
+                        "Access to the SD-19 'test' split is disabled during training "
+                        "(test_during_training=False)."
+                    )
                 allowed = self._split_index_sets.get(split_key)
                 if allowed is None:
-                    raise ValueError(f"Unknown split '{split}'. Expected 'train' or 'val'.")
+                    raise ValueError(f"Unknown split '{split}'. Expected 'train', 'val', or 'test'.")
                 lst = [idx for idx in lst if idx in allowed]
             if g_lists is not None and len(lst) > 1:
                 perm = torch.randperm(len(lst), generator=g_lists).tolist()
@@ -229,16 +245,42 @@ class SD19DataModule(pl.LightningDataModule):
 
         targets = torch.tensor([lbl for _, lbl in self.full.samples], dtype=torch.long)
 
-        N = len(self.full)
-        perm = torch.randperm(N, generator=self._rng())
-        n_val = int(self.hparams.val_split * N)
-        val_idx, train_idx = perm[:n_val], perm[n_val:]
+        val_frac = (
+            float(self.hparams.validation_fraction)
+            if getattr(self.hparams, "validation_fraction", None) is not None
+            else float(self.hparams.val_split)
+        )
+        test_during_training = bool(getattr(self.hparams, "test_during_training", True))
+        test_frac = float(getattr(self.hparams, "test_split", 0.0) or 0.0) if not test_during_training else 0.0
+        if not test_during_training and (test_frac <= 0.0 or val_frac <= 0.0):
+            raise ValueError(
+                "SD19DataModule with test_during_training=False requires positive test_split and validation_fraction."
+            )
+
+        # Stratified per-class split using already deterministically shuffled class_to_indices
+        train_list: List[int] = []
+        val_list: List[int] = []
+        test_list: List[int] = []
+        for lbl in sorted(self.class_to_indices.keys()):
+            cls_idxs = self.class_to_indices[lbl]
+            n_cls = len(cls_idxs)
+            n_test = max(1, int(round(test_frac * n_cls))) if (test_frac > 0.0 and n_cls > 2) else int(round(test_frac * n_cls))
+            n_val = max(1, int(round(val_frac * (n_cls - n_test)))) if (val_frac > 0.0 and (n_cls - n_test) > 1) else int(round(val_frac * (n_cls - n_test)))
+            test_list.extend(cls_idxs[:n_test])
+            val_list.extend(cls_idxs[n_test : n_test + n_val])
+            train_list.extend(cls_idxs[n_test + n_val :])
+
+        test_idx = torch.tensor(test_list, dtype=torch.long)
+        val_idx = torch.tensor(val_list, dtype=torch.long)
+        train_idx = torch.tensor(train_list, dtype=torch.long)
 
         if self.hparams.classes is not None:
             cls = torch.tensor(self.hparams.classes)
             mask = torch.isin(targets, cls)
             train_idx = train_idx[mask[train_idx]]
             val_idx = val_idx[mask[val_idx]]
+            if test_idx.numel() > 0:
+                test_idx = test_idx[mask[test_idx]]
 
         # apply optional global defaults (kept None by default to preserve old behavior)
         if self.hparams.default_per_class_limit_train:
@@ -267,11 +309,24 @@ class SD19DataModule(pl.LightningDataModule):
 
         train_idx_list = train_idx.tolist()
         val_idx_list = val_idx.tolist()
+        if not test_during_training:
+            if test_idx.numel() == 0:
+                raise ValueError("SD-19 sealed test partition is empty when test_during_training=False.")
+            test_idx_list = test_idx.tolist()
+        else:
+            test_idx_list = test_idx.tolist() if test_idx.numel() > 0 else list(val_idx_list)
+        self._split_indices = {
+            "train": train_idx_list,
+            "val": val_idx_list,
+            "test": test_idx_list,
+        }
         self._split_index_sets["train"] = set(train_idx_list)
         self._split_index_sets["val"] = set(val_idx_list)
+        self._split_index_sets["test"] = set(test_idx_list)
 
         self.train_sampler = _ListSampler(train_idx_list)
         self.val_sampler = _ListSampler(val_idx_list)
+        self.test_sampler = _ListSampler(test_idx_list)
 
         # datasets WITH transforms
         train_ds = _TransformedView(self.full, self.train_tfms)
@@ -293,12 +348,48 @@ class SD19DataModule(pl.LightningDataModule):
             pin_memory=True,
             persistent_workers=self.hparams.num_workers > 0,
         )
+        self._test_loader = DataLoader(
+            val_ds,
+            batch_size=self.hparams.batch_size,
+            sampler=self.test_sampler,
+            num_workers=self.hparams.num_workers,
+            pin_memory=True,
+            persistent_workers=self.hparams.num_workers > 0,
+        )
+
+    def dataset_manifest(self) -> Dict[str, object]:
+        def _hash(idxs: Sequence[int]) -> str:
+            payload = json.dumps([int(i) for i in idxs], separators=(",", ":")).encode("utf-8")
+            return hashlib.sha256(payload).hexdigest()
+
+        per_class_counts: Dict[str, Dict[str, int]] = {}
+        for split_name, idxs in self._split_indices.items():
+            counts: Dict[str, int] = {}
+            for i in idxs:
+                lbl = str(self.full.imgs[i][1])
+                counts[lbl] = counts.get(lbl, 0) + 1
+            per_class_counts[split_name] = counts
+        return {
+            "dataset": "sd19",
+            "split_seed": int(self.index_seed),
+            "test_during_training": bool(getattr(self.hparams, "test_during_training", True)),
+            "split_counts": {k: len(v) for k, v in self._split_indices.items()},
+            "split_sha256": {k: _hash(v) for k, v in self._split_indices.items()},
+            "per_class_counts": per_class_counts,
+        }
 
     def train_dataloader(self) -> DataLoader:
         return self._train_loader
 
     def val_dataloader(self) -> DataLoader:
         return self._val_loader
+
+    def test_dataloader(self, *, allow_sealed_test: bool = False) -> DataLoader:
+        if not allow_sealed_test and not bool(getattr(self.hparams, "test_during_training", True)):
+            raise RuntimeError(
+                "Access to the SD-19 'test' split is disabled during training (test_during_training=False)."
+            )
+        return self._test_loader
 
     # ---------- NEW: limited class/combined loaders ----------
 
@@ -345,6 +436,7 @@ class SD19DataModule(pl.LightningDataModule):
         seed: Optional[int] = None,
         split: str = "train",
         use_val_transforms: Optional[bool] = None,
+        allow_sealed_test: bool = False,
     ) -> Subset:
         """Return a Subset for a single class (optionally limited)."""
         lst = self._select_indices_for_classes(
@@ -352,6 +444,7 @@ class SD19DataModule(pl.LightningDataModule):
             per_class_limit=limit,
             seed=seed,
             split=split,
+            allow_sealed_test=allow_sealed_test,
         )
         if use_val_transforms is None:
             use_val_transforms = split != "train"
@@ -366,6 +459,7 @@ class SD19DataModule(pl.LightningDataModule):
         seed: Optional[int] = None,
         split: str = "train",
         use_val_transforms: Optional[bool] = None,
+        allow_sealed_test: bool = False,
     ) -> Subset:
         """Return a Subset for multiple classes (optionally limited)."""
         idxs = self._select_indices_for_classes(
@@ -374,6 +468,7 @@ class SD19DataModule(pl.LightningDataModule):
             max_total=max_total,
             seed=seed,
             split=split,
+            allow_sealed_test=allow_sealed_test,
         )
         if use_val_transforms is None:
             use_val_transforms = split != "train"

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import csv
+from contextlib import contextmanager
 from copy import deepcopy
 import inspect
 import io
 import math
+import os
+import random
 import tempfile
 import time
 from pathlib import Path
@@ -227,6 +230,9 @@ def _instantiate_datamodule(cfg: DictConfig, model_cfg: DictConfig) -> MNISTData
             batch_size=cfg.batch_size,
             num_workers=cfg.num_workers,
             data_dir=cfg.data_dir,
+            validation_fraction=cfg.get("validation_fraction", 0.0) or 0.0,
+            split_seed=cfg.get("split_seed", 20260819) or 20260819,
+            test_during_training=cfg.get("test_during_training", True),
         )
     elif name == "sd19":
         from data.sd19_datamodule import SD19DataModule  # lazy import
@@ -240,6 +246,10 @@ def _instantiate_datamodule(cfg: DictConfig, model_cfg: DictConfig) -> MNISTData
             num_workers=cfg.num_workers,
             data_dir=cfg.data_dir,
             val_split=cfg.get("val_split", 0.2),
+            validation_fraction=cfg.get("validation_fraction", None),
+            test_split=cfg.get("test_split", 0.1),
+            split_seed=cfg.get("split_seed", None),
+            test_during_training=cfg.get("test_during_training", True),
             download=cfg.get("download", True),
             download_url=cfg.get("download_url", None),
             download_root=cfg.get("download_root", None),
@@ -341,13 +351,16 @@ def _train_loader_for_classes(
         except Exception:
             loader = None
 
-    # If sampler is mutable, reshuffle indices when requested.
+    # If sampler is mutable, delegate per-epoch shuffling when supported, else one-shot fallback.
     if loader is not None and hasattr(loader, "sampler") and hasattr(loader.sampler, "set"):
         idxs = list(getattr(loader.sampler, "idxs", []))
-        if shuffle and len(idxs) > 1:
-            perm = torch.randperm(len(idxs)).tolist()
-            idxs = [idxs[i] for i in perm]
         try:
+            if "shuffle" in inspect.signature(loader.sampler.set).parameters:
+                loader.sampler.set(idxs, shuffle=bool(shuffle))
+                return loader
+            if shuffle and len(idxs) > 1:
+                perm = torch.randperm(len(idxs)).tolist()
+                idxs = [idxs[i] for i in perm]
             loader.sampler.set(idxs)
             return loader
         except Exception:
@@ -700,15 +713,20 @@ def _log_intrinsic_replay_examples(
             "class_samples": {},
         }
 
-    for cls in classes:
-        try:
-            imgs = replay.sample_image_tensors(cls, samples_per_class, view_shape=view_shape)
-        except Exception:
-            continue
-        imgs = imgs.detach().cpu()
-        collected.append((int(cls), imgs))
-        if timeline_entry is not None:
-            timeline_entry["class_samples"][int(cls)] = imgs.clone()
+    use_diag_counter = "counter" in inspect.signature(replay.sample_image_tensors).parameters
+    with _preserve_all_rng():
+        for cls in classes:
+            try:
+                kwargs = {"counter": "diagnostic"} if use_diag_counter else {}
+                imgs = replay.sample_image_tensors(
+                    cls, samples_per_class, view_shape=view_shape, **kwargs
+                )
+            except Exception:
+                continue
+            imgs = imgs.detach().cpu()
+            collected.append((int(cls), imgs))
+            if timeline_entry is not None:
+                timeline_entry["class_samples"][int(cls)] = imgs.clone()
 
     if not collected:
         return
@@ -907,76 +925,77 @@ def _log_ir_quality_diagnostics(
     figure_rows: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     input_dim = int(cfg.model.input_dim)
 
-    for cls in classes:
-        try:
-            subset = _get_class_dataset(dm, cls, split="val")
-            loader = _dataloader(
-                subset,
-                batch_size=nn_samples_per_class,
-                num_workers=0,
-                shuffle=False,
-            )
-            batch = next(iter(loader))
-        except Exception:
-            continue
-        clean_nn = batch[0][:nn_samples_per_class].to(device)
-        clean = clean_nn[:samples_per_class]
-        clean_flat = clean.view(clean.size(0), input_dim)
-        clean_nn_flat = clean_nn.view(clean_nn.size(0), input_dim)
-        try:
-            latents = replay.sample_latent(cls, samples_per_class)
-            generated_flat = replay.decoder(latents)
-        except Exception:
-            continue
-        generated_flat = generated_flat.detach()
-        with torch.no_grad():
-            clean_recon = model(clean_flat)
-            if isinstance(clean_recon, dict):
-                clean_recon = clean_recon.get("recon")
-            clean_recon = clean_recon.detach()
-            generated_reencoded = model.encoder(generated_flat)
-            clean_top = model.encoder(clean_nn_flat)
-            roundtrip = torch.linalg.norm(generated_reencoded - latents, dim=1).detach().cpu()
-            top_nn = _nearest_distance_summary(generated_reencoded, clean_top)
-            pixel_nn = _nearest_distance_summary(generated_flat, clean_nn_flat)
+    with _preserve_all_rng():
+        for cls in classes:
+            try:
+                subset = _get_class_dataset(dm, cls, split="val")
+                loader = _dataloader(
+                    subset,
+                    batch_size=nn_samples_per_class,
+                    num_workers=0,
+                    shuffle=False,
+                )
+                batch = next(iter(loader))
+            except Exception:
+                continue
+            clean_nn = batch[0][:nn_samples_per_class].to(device)
+            clean = clean_nn[:samples_per_class]
+            clean_flat = clean.view(clean.size(0), input_dim)
+            clean_nn_flat = clean_nn.view(clean_nn.size(0), input_dim)
+            try:
+                latents = replay.sample_latent(cls, samples_per_class)
+                generated_flat = replay.decoder(latents)
+            except Exception:
+                continue
+            generated_flat = generated_flat.detach()
+            with torch.no_grad():
+                clean_recon = model(clean_flat)
+                if isinstance(clean_recon, dict):
+                    clean_recon = clean_recon.get("recon")
+                clean_recon = clean_recon.detach()
+                generated_reencoded = model.encoder(generated_flat)
+                clean_top = model.encoder(clean_nn_flat)
+                roundtrip = torch.linalg.norm(generated_reencoded - latents, dim=1).detach().cpu()
+                top_nn = _nearest_distance_summary(generated_reencoded, clean_top)
+                pixel_nn = _nearest_distance_summary(generated_flat, clean_nn_flat)
 
-        payload["classes"][str(cls)] = {
-            "clean_pixel_stats": _tensor_stats(clean_flat),
-            "clean_recon_pixel_stats": _tensor_stats(clean_recon),
-            "generated_pixel_stats": _tensor_stats(generated_flat),
-            "clean_feature_stats": _feature_stats_by_level(model, clean_flat),
-            "generated_feature_stats": _feature_stats_by_level(model, generated_flat),
-            "clean_recon_error": _recon_error_summary(
-                model, clean_flat, levels=len(model.hidden_sizes)
-            ),
-            "generated_recon_error": _recon_error_summary(
-                model, generated_flat, levels=len(model.hidden_sizes)
-            ),
-            "latent": _latent_diagnostics(replay, cls, latents),
-            "filter_acceptance": _filter_acceptance_diagnostics(
-                replay,
-                cls,
-                n_candidates=max(samples_per_class, 256),
-            ),
-            "roundtrip": {
-                "mean": float(roundtrip.mean().item()),
-                "std": float(roundtrip.std(unbiased=False).item()),
-                "min": float(roundtrip.min().item()),
-                "max": float(roundtrip.max().item()),
-            },
-            "nearest_neighbor": {
-                "pixel": pixel_nn,
-                "top_latent": top_nn,
-            },
-        }
-        figure_rows.append(
-            (
-                cls,
-                clean[:plot_per_class].detach().cpu(),
-                clean_recon[:plot_per_class].view(-1, *view_shape).detach().cpu(),
-                generated_flat[:plot_per_class].view(-1, *view_shape).detach().cpu(),
+            payload["classes"][str(cls)] = {
+                "clean_pixel_stats": _tensor_stats(clean_flat),
+                "clean_recon_pixel_stats": _tensor_stats(clean_recon),
+                "generated_pixel_stats": _tensor_stats(generated_flat),
+                "clean_feature_stats": _feature_stats_by_level(model, clean_flat),
+                "generated_feature_stats": _feature_stats_by_level(model, generated_flat),
+                "clean_recon_error": _recon_error_summary(
+                    model, clean_flat, levels=len(model.hidden_sizes)
+                ),
+                "generated_recon_error": _recon_error_summary(
+                    model, generated_flat, levels=len(model.hidden_sizes)
+                ),
+                "latent": _latent_diagnostics(replay, cls, latents),
+                "filter_acceptance": _filter_acceptance_diagnostics(
+                    replay,
+                    cls,
+                    n_candidates=max(samples_per_class, 256),
+                ),
+                "roundtrip": {
+                    "mean": float(roundtrip.mean().item()),
+                    "std": float(roundtrip.std(unbiased=False).item()),
+                    "min": float(roundtrip.min().item()),
+                    "max": float(roundtrip.max().item()),
+                },
+                "nearest_neighbor": {
+                    "pixel": pixel_nn,
+                    "top_latent": top_nn,
+                },
+            }
+            figure_rows.append(
+                (
+                    cls,
+                    clean[:plot_per_class].detach().cpu(),
+                    clean_recon[:plot_per_class].view(-1, *view_shape).detach().cpu(),
+                    generated_flat[:plot_per_class].view(-1, *view_shape).detach().cpu(),
+                )
             )
-        )
 
     if not payload["classes"]:
         return
@@ -1273,6 +1292,34 @@ def _log_reconstruction_artifacts(
 ) -> None:
     if isinstance(logger, _NullLogger) or plot_recon_grid_mlflow is None:
         return
+    with _preserve_all_rng():
+        _log_reconstruction_artifacts_inner(
+            model,
+            dm,
+            classes,
+            learned_count,
+            device,
+            logger,
+            step,
+            timeline_records=timeline_records,
+            stage_label=stage_label,
+            timeline_max_samples=timeline_max_samples,
+        )
+
+
+def _log_reconstruction_artifacts_inner(
+    model,
+    dm,
+    classes: Sequence[int],
+    learned_count: int,
+    device: torch.device,
+    logger,
+    step: int,
+    *,
+    timeline_records: list[dict] | None = None,
+    stage_label: str | None = None,
+    timeline_max_samples: int | None = None,
+) -> None:
     sample = _make_fixed_visual_batch(dm, classes, device)
     if sample is None:
         sample = _maybe_make_visual_batch(dm, classes, device)
@@ -1513,47 +1560,50 @@ def _refresh_thresholds_for_learned_classes(
     if not learned:
         raise ValueError("Threshold refresh requires at least one learned class")
     source = str(cfg.experiment.threshold.get("refresh_source", "dataset")).lower()
-    if source == "dataset":
-        threshold_subset = _get_combined_dataset(dm, learned, split="train")
-        threshold_loader = _dataloader(
-            threshold_subset,
-            batch_size=cfg.data.batch_size,
-            num_workers=cfg.data.num_workers,
-            shuffle=False,
-        )
-    elif source == "replay":
-        if replay is None:
-            raise ValueError("Replay-sourced threshold refresh requires replay to be enabled")
-        available = set(int(cls) for cls in replay.available_classes())
-        missing = [int(cls) for cls in learned if int(cls) not in available]
-        if missing:
-            raise RuntimeError(
-                "Replay-sourced threshold refresh is missing learned classes: "
-                f"{missing}"
+    with _preserve_all_rng():
+        if source == "dataset":
+            threshold_subset = _get_combined_dataset(dm, learned, split="train")
+            threshold_loader = _dataloader(
+                threshold_subset,
+                batch_size=cfg.data.batch_size,
+                num_workers=cfg.data.num_workers,
+                shuffle=False,
             )
-        n_per_class = int(
-            cfg.experiment.threshold.get("refresh_samples_per_class", 1024)
-        )
-        if n_per_class <= 0:
-            raise ValueError("threshold.refresh_samples_per_class must be positive")
-        samples: list[torch.Tensor] = []
-        labels: list[torch.Tensor] = []
-        for cls in learned:
-            generated = replay.sample_images(int(cls), n_per_class).detach().cpu()
-            samples.append(generated)
-            labels.append(torch.full((n_per_class,), int(cls), dtype=torch.long))
-        threshold_subset = TensorDataset(torch.cat(samples), torch.cat(labels))
-        threshold_loader = _dataloader(
-            threshold_subset,
-            batch_size=cfg.data.batch_size,
-            num_workers=0,
-            shuffle=False,
-        )
-    else:
-        raise ValueError(
-            f"Unknown threshold.refresh_source {source!r}; expected dataset or replay"
-        )
-    values = _collect_thresholds(model, threshold_loader, cfg, logger=logger)
+        elif source == "replay":
+            if replay is None:
+                raise ValueError("Replay-sourced threshold refresh requires replay to be enabled")
+            available = set(int(cls) for cls in replay.available_classes())
+            missing = [int(cls) for cls in learned if int(cls) not in available]
+            if missing:
+                raise RuntimeError(
+                    "Replay-sourced threshold refresh is missing learned classes: "
+                    f"{missing}"
+                )
+            n_per_class = int(
+                cfg.experiment.threshold.get("refresh_samples_per_class", 1024)
+            )
+            if n_per_class <= 0:
+                raise ValueError("threshold.refresh_samples_per_class must be positive")
+            samples: list[torch.Tensor] = []
+            labels: list[torch.Tensor] = []
+            use_diag_counter = "counter" in inspect.signature(replay.sample_images).parameters
+            for cls in learned:
+                kwargs = {"counter": "diagnostic"} if use_diag_counter else {}
+                generated = replay.sample_images(int(cls), n_per_class, **kwargs).detach().cpu()
+                samples.append(generated)
+                labels.append(torch.full((n_per_class,), int(cls), dtype=torch.long))
+            threshold_subset = TensorDataset(torch.cat(samples), torch.cat(labels))
+            threshold_loader = _dataloader(
+                threshold_subset,
+                batch_size=cfg.data.batch_size,
+                num_workers=0,
+                shuffle=False,
+            )
+        else:
+            raise ValueError(
+                f"Unknown threshold.refresh_source {source!r}; expected dataset or replay"
+            )
+        values = _collect_thresholds(model, threshold_loader, cfg, logger=logger)
     for level, value in enumerate(values):
         logger.log_metrics(
             {f"threshold_refresh/before_class_{before_class}/level_{level}": float(value)},
@@ -1931,16 +1981,37 @@ def _bootstrap_replay(
     batch_size: int,
     num_workers: int,
     reset_stats: bool = False,
+    preserve_counts: bool = False,
 ) -> None:
     if reset_stats:
+        saved_gen = dict(getattr(replay, "generated_counts", {})) if preserve_counts else {}
+        saved_diag = (
+            dict(getattr(replay, "diagnostic_generated_counts", {})) if preserve_counts else {}
+        )
         reset_fn = getattr(replay, "reset", None)
         if callable(reset_fn):
-            reset_fn()
+            try:
+                accepts_clear = "clear_counts" in inspect.signature(reset_fn).parameters
+            except (TypeError, ValueError):
+                accepts_clear = False
+            if preserve_counts and accepts_clear:
+                reset_fn(clear_counts=False)
+            else:
+                reset_fn()
         else:
             if hasattr(replay, "stats"):
                 replay.stats.clear()
             if hasattr(replay, "set_class_weights"):
                 replay.set_class_weights({})
+        if preserve_counts:
+            gen_attr = getattr(replay, "generated_counts", None)
+            if isinstance(gen_attr, dict):
+                gen_attr.clear()
+                gen_attr.update(saved_gen)
+            diag_attr = getattr(replay, "diagnostic_generated_counts", None)
+            if isinstance(diag_attr, dict):
+                diag_attr.clear()
+                diag_attr.update(saved_diag)
 
     t_total = time.perf_counter()
     for cls in classes:
@@ -2155,6 +2226,8 @@ def _save_incremental_checkpoint(
     path_value: str,
     cfg: DictConfig,
     growth_reports: dict | None = None,
+    replay_diagnostics: list[dict[str, Any]] | None = None,
+    threshold_history: list[dict[str, Any]] | None = None,
 ) -> Path:
     # The next class begins by promoting every plastic node. Doing it here is
     # function-preserving and lets a resumed model be rebuilt from layer sizes.
@@ -2163,10 +2236,21 @@ def _save_incremental_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     replay_payload = None
     if replay is not None:
-        replay_payload = {
-            "stats": _cpu_tree(replay.stats),
-            "class_weights": replay.get_class_weights(),
-        }
+        if isinstance(replay, DatasetReplay) and replay.max_per_class is None:
+            replay_payload = {
+                "storage": "datamodule",
+                "classes": replay.available_classes(),
+                "counts": {
+                    int(cls): int(stats.get("count", 0))
+                    for cls, stats in replay.stats.items()
+                },
+                "class_weights": replay.get_class_weights(),
+            }
+        else:
+            replay_payload = {
+                "stats": _cpu_tree(replay.stats),
+                "class_weights": replay.get_class_weights(),
+            }
     payload = {
         "format_version": 1,
         "state_dict": _cpu_tree(model.state_dict()),
@@ -2177,6 +2261,8 @@ def _save_incremental_checkpoint(
         "learned": [int(cls) for cls in learned],
         "thresholds": [float(value) for value in thresholds],
         "eval_records": eval_records,
+        "replay_diagnostics": list(replay_diagnostics or []),
+        "threshold_history": list(threshold_history or []),
         "training_stats": dict(training_stats),
         "growth_reports": _cpu_tree(growth_reports or {}),
         "model_update_steps": int(getattr(model, "update_steps", 0)),
@@ -2192,6 +2278,169 @@ def _save_incremental_checkpoint(
     torch.save(payload, tmp)
     tmp.replace(path)
     return path
+
+
+@contextmanager
+def _preserve_all_rng():
+    """Save and restore Python, NumPy, PyTorch, and CUDA RNG states around diagnostics."""
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    torch_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    try:
+        yield
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(torch_state)
+        if cuda_states is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(cuda_states)
+
+
+def _evaluate_pre_acquisition(
+    trainer: NeurogenesisTrainer | IncrementalTrainer,
+    dm,
+    class_id: int,
+    learned: Sequence[int],
+    cfg: DictConfig,
+    step: int,
+) -> list[dict]:
+    """Evaluate incoming class validation error *before* training on it."""
+    try:
+        cls_subset = _get_class_dataset(dm, int(class_id), split="val")
+    except Exception:
+        return []
+    if len(cls_subset) == 0:
+        return []
+    cls_loader = _dataloader(
+        cls_subset,
+        batch_size=cfg.data.batch_size,
+        num_workers=0,
+        shuffle=False,
+    )
+    was_training = bool(getattr(trainer.ae, "training", True))
+    with _preserve_all_rng():
+        cls_mean, cls_max, cls_std = trainer.test_all_levels(cls_loader)
+        top_level = len(cls_mean) - 1
+        fg_mse = _foreground_reconstruction_mse(trainer.ae, cls_loader, level=top_level)
+    trainer.ae.train(was_training)
+    classes_repr = ",".join(str(int(c)) for c in learned)
+    records: list[dict] = []
+    for idx, (mean_v, max_v, std_v) in enumerate(zip(cls_mean, cls_max, cls_std)):
+        rec = {
+            "step": int(step),
+            "scope": "pre_acquisition",
+            "learned_status": "unlearned",
+            "new_class": int(class_id),
+            "class_id": int(class_id),
+            "layer": idx,
+            "classes": classes_repr,
+            "mean": float(mean_v),
+            "max": float(max_v),
+            "std": float(std_v),
+        }
+        if idx == top_level:
+            rec["foreground_mse"] = float(fg_mse)
+        records.append(rec)
+    return records
+
+
+def _collect_replay_step_diagnostics(
+    replay,
+    model: NGAutoEncoder,
+    dm,
+    classes: Sequence[int],
+    *,
+    cfg: DictConfig,
+    device: torch.device,
+    step: int,
+) -> list[dict[str, Any]]:
+    """Collect quantitative replay counts and generator fidelity metrics for one step."""
+    if replay is None or not hasattr(replay, "describe"):
+        return []
+    desc = replay.describe()
+    rows: list[dict[str, Any]] = []
+    input_dim = int(cfg.model.input_dim)
+    top_level = len(model.hidden_sizes) - 1
+    was_training = bool(getattr(model, "training", True))
+
+    with _preserve_all_rng(), torch.no_grad():
+        try:
+            model.eval()
+            for cls in sorted({int(c) for c in classes if int(c) in desc}):
+                cls_desc = desc[cls]
+                row: dict[str, Any] = {
+                    "step": int(step),
+                    "replay_class": int(cls),
+                    "real_count": int(cls_desc.get("count", 0)),
+                    "generated_count": int(cls_desc.get("generated_count", 0)),
+                    "latent_mean_error": "",
+                    "covariance_error": "",
+                    "cov_condition": cls_desc.get("cov_condition", ""),
+                    "round_trip_error": "",
+                    "nearest_neighbor_mean": "",
+                    "nearest_neighbor_p95": "",
+                    "generated_diversity": cls_desc.get("latent_var_mean", ""),
+                    "real_error_p50": "",
+                    "real_error_p95": "",
+                    "generated_error_p50": "",
+                    "generated_error_p95": "",
+                }
+                if isinstance(replay, IntrinsicReplay) and cls in replay.stats:
+                    n_diag = min(64, max(8, int(row["real_count"] or 8)))
+                    z_gen = replay._sample_class_latent(cls, n_diag)
+                    x_gen = replay.decoder(z_gen).detach()
+                    mu_target = replay.stats[cls]["mean"].detach()
+                    L_target = replay.stats[cls]["L"].detach()
+                    cov_target = L_target @ L_target.T
+                    z_centered = z_gen - z_gen.mean(dim=0, keepdim=True)
+                    cov_gen = (
+                        (z_centered.T @ z_centered) / max(z_gen.size(0) - 1, 1)
+                    )
+                    z_re = model.encoder(x_gen)
+                    round_trip = torch.linalg.norm(z_re - z_gen, dim=1)
+                    gen_recon = model.forward_partial(x_gen, top_level)
+                    gen_err = model.reconstruction_error(gen_recon, x_gen).detach().float().cpu()
+
+                    row["latent_mean_error"] = float(
+                        torch.linalg.norm(z_gen.mean(dim=0) - mu_target).item()
+                    )
+                    row["covariance_error"] = float(torch.linalg.norm(cov_gen - cov_target).item())
+                    row["round_trip_error"] = float(round_trip.mean().item())
+                    row["generated_diversity"] = float(
+                        z_gen.var(dim=0, unbiased=False).mean().item()
+                    )
+                    row["generated_error_p50"] = float(torch.quantile(gen_err, 0.50).item())
+                    row["generated_error_p95"] = float(torch.quantile(gen_err, 0.95).item())
+
+                    # Measure nearest neighbors and real-image error percentiles against val split
+                    try:
+                        val_subset = _get_class_dataset(dm, cls, split="val")
+                        if len(val_subset) > 0:
+                            val_loader = _dataloader(
+                                val_subset,
+                                batch_size=min(128, len(val_subset)),
+                                num_workers=0,
+                                shuffle=False,
+                            )
+                            val_batch = next(iter(val_loader))[0].to(device).view(-1, input_dim)
+                            dists = torch.cdist(x_gen.float(), val_batch.float()).min(dim=1).values
+                            real_recon = model.forward_partial(val_batch, top_level)
+                            real_err = (
+                                model.reconstruction_error(real_recon, val_batch).detach().float().cpu()
+                            )
+                            row["nearest_neighbor_mean"] = float(dists.mean().item())
+                            row["nearest_neighbor_p95"] = float(
+                                torch.quantile(dists.detach().float().cpu(), 0.95).item()
+                            )
+                            row["real_error_p50"] = float(torch.quantile(real_err, 0.50).item())
+                            row["real_error_p95"] = float(torch.quantile(real_err, 0.95).item())
+                    except Exception:
+                        pass
+                rows.append(row)
+        finally:
+            model.train(was_training)
+    return rows
 
 
 def _foreground_reconstruction_mse(
@@ -2360,6 +2609,10 @@ def run(cfg: DictConfig) -> None:
         "neurogenesis_parameter_updates": 0,
         "incremental_parameter_updates": 0,
         "total_parameter_updates": 0,
+        "threshold_wall_seconds": 0.0,
+        "replay_refresh_wall_seconds": 0.0,
+        "eval_wall_seconds": 0.0,
+        "incremental_training_wall_seconds": 0.0,
     }
     if resume_payload is not None:
         training_stats.update(resume_payload.get("training_stats", {}))
@@ -2403,6 +2656,16 @@ def run(cfg: DictConfig) -> None:
 
     model = _build_model(cfg, device)
 
+    checkpoint_paths: dict[str, str] = {}
+    checkpoint_dir_cfg = cfg.training.get("checkpoint_dir", None)
+    checkpoint_dir = (
+        Path(str(checkpoint_dir_cfg)).expanduser().resolve()
+        if checkpoint_dir_cfg
+        else None
+    )
+    if checkpoint_dir is not None:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
     t_pre0 = time.perf_counter()
     checkpoint_in = cfg.training.get("base_checkpoint", None)
     if resume_payload is not None:
@@ -2415,6 +2678,10 @@ def run(cfg: DictConfig) -> None:
         loaded_path = _load_base_checkpoint(model, checkpoint_in, cfg)
         logger.log_metrics({"config/base_checkpoint_loaded": 1.0}, step=0)
         logger.log_text(str(loaded_path), "config/base_checkpoint.txt")
+        checkpoint_paths["base"] = str(loaded_path)
+        if checkpoint_dir is not None:
+            saved_base = _save_base_checkpoint(model, str(checkpoint_dir / "base.pt"), cfg)
+            checkpoint_paths["base"] = str(saved_base)
         pretrainer = None
     else:
         pretrainer = _pretrain(model, dm, cfg, device, logger)
@@ -2422,8 +2689,14 @@ def run(cfg: DictConfig) -> None:
         if checkpoint_out:
             saved_path = _save_base_checkpoint(model, checkpoint_out, cfg)
             logger.log_text(str(saved_path), "config/base_checkpoint.txt")
-    logger.log_metrics({"timing/pretrain_sec": time.perf_counter() - t_pre0})
+            checkpoint_paths["base"] = str(saved_path)
+        if checkpoint_dir is not None:
+            saved_base = _save_base_checkpoint(model, str(checkpoint_dir / "base.pt"), cfg)
+            checkpoint_paths["base"] = str(saved_base)
+    pretrain_sec = time.perf_counter() - t_pre0
+    logger.log_metrics({"timing/pretrain_sec": pretrain_sec})
     training_stats["pretrain_parameter_updates"] = getattr(pretrainer, "update_steps", 0)
+    training_stats["pretrain_wall_seconds"] = float(pretrain_sec)
     if resume_payload is None:
         model.reset_update_counter()
 
@@ -2436,7 +2709,11 @@ def run(cfg: DictConfig) -> None:
     use_replay = regime_replay and replay_enabled
 
     thresholds: List[float] = []
-    threshold_history: list[dict[str, Any]] = []
+    threshold_history: list[dict[str, Any]] = (
+        list(resume_payload.get("threshold_history", []))
+        if resume_payload is not None
+        else []
+    )
     if use_neurogenesis:
         manual_thresholds = None
         try:
@@ -2456,7 +2733,9 @@ def run(cfg: DictConfig) -> None:
                 num_workers=cfg.data.num_workers,
                 shuffle=False,
             )
+            t_thr0 = time.perf_counter()
             thresholds = _collect_thresholds(model, threshold_loader, cfg, logger=logger)
+            training_stats["threshold_wall_seconds"] = float(training_stats["threshold_wall_seconds"]) + (time.perf_counter() - t_thr0)
 
         if len(thresholds) != len(cfg.model.hidden_sizes):
             raise RuntimeError(
@@ -2474,13 +2753,14 @@ def run(cfg: DictConfig) -> None:
             logger.log_metrics({f"threshold/effective_level_{i}": float(thr * thresh_factor)}, step=0)
         _log_threshold_audit(model, dm, cfg, thresholds, device, logger)
         _log_growth_wiring_probe(model, dm, cfg, device, logger)
-        threshold_history.append(
-            {
-                "stage": "initial",
-                "calibration_classes": [int(cls) for cls in cfg.experiment.base_classes],
-                "thresholds": [float(value) for value in thresholds],
-            }
-        )
+        if resume_payload is None:
+            threshold_history.append(
+                {
+                    "stage": "initial",
+                    "calibration_classes": [int(cls) for cls in cfg.experiment.base_classes],
+                    "thresholds": [float(value) for value in thresholds],
+                }
+            )
 
     replay = None
     if use_replay:
@@ -2516,18 +2796,43 @@ def run(cfg: DictConfig) -> None:
                     f"configured mode {replay_mode!r}."
                 )
             replay_payload = resume_payload.get("replay") or {}
-            replay.stats = _cpu_tree(replay_payload.get("stats", {}))
-            if isinstance(replay, IntrinsicReplay):
-                replay.stats = {
-                    int(cls): _cpu_tree(stats)
+            if isinstance(replay, DatasetReplay) and replay_payload.get("storage") == "datamodule":
+                classes = [int(c) for c in replay_payload.get("classes", [])]
+                _bootstrap_replay(
+                    replay,
+                    dm,
+                    classes,
+                    batch_size=min(cfg.replay.stats_batch_size, cfg.data.batch_size),
+                    num_workers=cfg.data.num_workers,
+                    reset_stats=True,
+                )
+                expected_counts = {
+                    int(cls): int(cnt)
+                    for cls, cnt in (replay_payload.get("counts") or {}).items()
+                }
+                actual_counts = {
+                    int(cls): int(stats.get("count", 0))
                     for cls, stats in replay.stats.items()
                 }
-                for stats in replay.stats.values():
-                    for key, value in list(stats.items()):
-                        if torch.is_tensor(value):
-                            stats[key] = value.to(device)
-                replay.sync_encoder_latent_dim()
-            replay.set_class_weights(replay_payload.get("class_weights", {}))
+                if actual_counts != expected_counts:
+                    raise ValueError(
+                        "Reconstructed DatasetReplay counts "
+                        f"{actual_counts} do not match checkpoint counts {expected_counts}."
+                    )
+                replay.set_class_weights(replay_payload.get("class_weights", {}))
+            else:
+                replay.stats = _cpu_tree(replay_payload.get("stats", {}))
+                if isinstance(replay, IntrinsicReplay):
+                    replay.stats = {
+                        int(cls): _cpu_tree(stats)
+                        for cls, stats in replay.stats.items()
+                    }
+                    for stats in replay.stats.values():
+                        for key, value in list(stats.items()):
+                            if torch.is_tensor(value):
+                                stats[key] = value.to(device)
+                    replay.sync_encoder_latent_dim()
+                replay.set_class_weights(replay_payload.get("class_weights", {}))
         else:
             _bootstrap_replay(
                 replay,
@@ -2537,8 +2842,10 @@ def run(cfg: DictConfig) -> None:
                 num_workers=cfg.data.num_workers,
                 reset_stats=True,
             )
+        t_boot_elapsed = time.perf_counter() - t_boot0
+        training_stats["replay_refresh_wall_seconds"] = float(training_stats["replay_refresh_wall_seconds"]) + t_boot_elapsed
         logger.log_metrics(
-            {"timing/replay_bootstrap_sec": time.perf_counter() - t_boot0},
+            {"timing/replay_bootstrap_sec": t_boot_elapsed},
             step=len(cfg.experiment.base_classes),
         )
         _log_replay_stats(replay, logger, step=len(cfg.experiment.base_classes))
@@ -2589,11 +2896,24 @@ def run(cfg: DictConfig) -> None:
             plasticity_decoder_lr_ratio=cfg.neurogenesis.get(
                 "plasticity_decoder_lr_ratio", 0.01
             ),
+            plasticity_new_decoder_lr_mode=cfg.neurogenesis.get(
+                "plasticity_new_decoder_lr_mode", "decoder_ratio"
+            ),
+            new_decoder_column_init_scale=cfg.neurogenesis.get(
+                "new_decoder_column_init_scale", 1.0
+            ),
             stability_lr_ratio=cfg.neurogenesis.get("stability_lr_ratio", 0.01),
             next_layer_lr_ratio=cfg.neurogenesis.get("next_layer_lr_ratio", 0.01),
+            next_layer_stability_lr_ratio=cfg.neurogenesis.get(
+                "next_layer_stability_lr_ratio", None
+            ),
             next_layer_optimization=cfg.neurogenesis.get(
                 "next_layer_optimization", "broad"
             ),
+            stability_replay_source=cfg.neurogenesis.get(
+                "stability_replay_source", "frozen_pre_growth"
+            ),
+            fit_replay_after_class=False,
             replay_old_limit=cfg.neurogenesis.get("replay_old_limit", None),
             stability_replay_mode=cfg.neurogenesis.get("stability_replay_mode", "ratio"),
             stability_replay_ratio=cfg.neurogenesis.get("stability_replay_ratio", 1.0),
@@ -2693,6 +3013,7 @@ def run(cfg: DictConfig) -> None:
             replay_ratio=cfg.replay.get("batch_ratio", 1.0),
             replay_mode=cfg.replay.get("sampling_mode", "ratio"),
             replay_per_class_ratio=cfg.replay.get("per_class_batch_ratio", 1.0),
+            fit_replay_after_class=False,
             device=device,
             logger=logger,
             **trainer_kwargs,
@@ -2728,8 +3049,26 @@ def run(cfg: DictConfig) -> None:
         if resume_payload is not None
         else []
     )
+    replay_diagnostics_records: list[dict[str, Any]] = (
+        list(resume_payload.get("replay_diagnostics", []))
+        if resume_payload is not None
+        else []
+    )
     if resume_payload is None:
+        t_eval0 = time.perf_counter()
         eval_records.extend(_evaluate(trainer, dm, learned, cfg, step=len(learned), logger=logger))
+        replay_diagnostics_records.extend(
+            _collect_replay_step_diagnostics(
+                replay,
+                model,
+                dm,
+                learned,
+                cfg=cfg,
+                device=device,
+                step=len(learned),
+            )
+        )
+        training_stats["eval_wall_seconds"] = float(training_stats["eval_wall_seconds"]) + (time.perf_counter() - t_eval0)
         base_stage_label = f"Step {len(learned)} (base)"
         _log_reconstruction_artifacts(
             model,
@@ -2758,9 +3097,17 @@ def run(cfg: DictConfig) -> None:
     train_limit_per_class = cfg.experiment.get("incremental_train_limit_per_class", None)
     for stage, class_id in enumerate(incremental_classes, start=1):
         t_learn0 = time.perf_counter()
+        t_preeval0 = time.perf_counter()
+        eval_records.extend(
+            _evaluate_pre_acquisition(
+                trainer, dm, int(class_id), learned, cfg, step=len(learned) + 1
+            )
+        )
+        training_stats["eval_wall_seconds"] = float(training_stats["eval_wall_seconds"]) + (time.perf_counter() - t_preeval0)
         if use_neurogenesis and bool(
             cfg.experiment.threshold.get("refresh_before_class", False)
         ):
+            t_ref0 = time.perf_counter()
             thresholds = _refresh_thresholds_for_learned_classes(
                 model,
                 dm,
@@ -2770,6 +3117,7 @@ def run(cfg: DictConfig) -> None:
                 replay=replay,
                 before_class=int(class_id),
             )
+            training_stats["threshold_wall_seconds"] = float(training_stats["threshold_wall_seconds"]) + (time.perf_counter() - t_ref0)
             trainer.thresholds = list(thresholds)
             threshold_history.append(
                 {
@@ -2795,7 +3143,9 @@ def run(cfg: DictConfig) -> None:
             if eval_sample is not None:
                 eval_images, _, _, _ = _unpack_visual_batch(eval_sample)
                 trainer.set_recon_eval_batch(eval_images)
+        training_started = time.perf_counter()
         trainer.learn_class(class_id, loader)
+        training_stats["incremental_training_wall_seconds"] += time.perf_counter() - training_started
         logger.log_metrics(
             {"timing/learn_class_sec": time.perf_counter() - t_learn0}, step=len(learned) + 1
         )
@@ -2830,9 +3180,12 @@ def run(cfg: DictConfig) -> None:
                 batch_size=min(cfg.replay.stats_batch_size, cfg.data.batch_size),
                 num_workers=cfg.data.num_workers,
                 reset_stats=reset_replay_stats,
+                preserve_counts=True,
             )
+            t_boot_inc_elapsed = time.perf_counter() - t_boot_inc0
+            training_stats["replay_refresh_wall_seconds"] = float(training_stats["replay_refresh_wall_seconds"]) + t_boot_inc_elapsed
             logger.log_metrics(
-                {"timing/replay_update_sec": time.perf_counter() - t_boot_inc0},
+                {"timing/replay_update_sec": t_boot_inc_elapsed},
                 step=len(learned_so_far),
             )
             logger.log_metrics(
@@ -2856,7 +3209,20 @@ def run(cfg: DictConfig) -> None:
             logger=logger,
             step=len(learned),
         )
+        t_step_eval0 = time.perf_counter()
         eval_records.extend(_evaluate(trainer, dm, learned, cfg, step=len(learned), logger=logger))
+        replay_diagnostics_records.extend(
+            _collect_replay_step_diagnostics(
+                replay,
+                model,
+                dm,
+                learned,
+                cfg=cfg,
+                device=device,
+                step=len(learned),
+            )
+        )
+        training_stats["eval_wall_seconds"] = float(training_stats["eval_wall_seconds"]) + (time.perf_counter() - t_step_eval0)
         t_fig0 = time.perf_counter()
         _log_reconstruction_artifacts(
             model,
@@ -2883,7 +3249,7 @@ def run(cfg: DictConfig) -> None:
             stage_label=f"Step {len(learned)} (added {class_id})",
         )
         checkpoint_out = cfg.training.get("incremental_checkpoint_out", None)
-        if checkpoint_out:
+        if checkpoint_out or checkpoint_dir is not None:
             if use_neurogenesis:
                 training_stats["neurogenesis_parameter_updates"] = int(
                     getattr(model, "update_steps", 0)
@@ -2897,18 +3263,52 @@ def run(cfg: DictConfig) -> None:
                 + training_stats["neurogenesis_parameter_updates"]
                 + training_stats["incremental_parameter_updates"]
             )
-            saved_path = _save_incremental_checkpoint(
-                model,
-                replay,
-                learned,
-                thresholds,
-                eval_records,
-                training_stats,
-                checkpoint_out,
-                cfg,
-                growth_reports=getattr(trainer, "class_reports", {}),
-            )
-            logger.log_text(str(saved_path), "config/incremental_checkpoint.txt")
+            if checkpoint_out:
+                saved_path = _save_incremental_checkpoint(
+                    model,
+                    replay,
+                    learned,
+                    thresholds,
+                    eval_records,
+                    training_stats,
+                    checkpoint_out,
+                    cfg,
+                    growth_reports=getattr(trainer, "class_reports", {}),
+                    replay_diagnostics=replay_diagnostics_records,
+                    threshold_history=threshold_history,
+                )
+                logger.log_text(str(saved_path), "config/incremental_checkpoint.txt")
+                checkpoint_paths[f"step_{len(learned):02d}"] = str(saved_path)
+            if checkpoint_dir is not None:
+                step_ckpt = checkpoint_dir / f"step_{len(learned):02d}_class_{int(class_id)}.pt"
+                saved_step = _save_incremental_checkpoint(
+                    model,
+                    replay,
+                    learned,
+                    thresholds,
+                    eval_records,
+                    training_stats,
+                    str(step_ckpt),
+                    cfg,
+                    growth_reports=getattr(trainer, "class_reports", {}),
+                    replay_diagnostics=replay_diagnostics_records,
+                    threshold_history=threshold_history,
+                )
+                checkpoint_paths[f"step_{len(learned):02d}"] = str(saved_step)
+                # Also write step_XX.pt alias atomically (hardlinked when supported to avoid tar bloat)
+                alias_ckpt = checkpoint_dir / f"step_{len(learned):02d}.pt"
+                if alias_ckpt != saved_step:
+                    alias_tmp = alias_ckpt.with_name(alias_ckpt.name + ".tmp")
+                    alias_tmp.unlink(missing_ok=True)
+                    try:
+                        os.link(saved_step, alias_tmp)
+                    except OSError:
+                        alias_tmp.write_bytes(saved_step.read_bytes())
+                    alias_tmp.replace(alias_ckpt)
+
+    if hasattr(trainer, "phase_metrics"):
+        for k, v in trainer.phase_metrics.items():
+            training_stats[k] = v
 
     if use_neurogenesis:
         training_stats["neurogenesis_parameter_updates"] = getattr(model, "update_steps", 0)
@@ -2930,17 +3330,38 @@ def run(cfg: DictConfig) -> None:
         view_shape=view_shape,
         logger=logger,
     )
-    logger.log_metrics({"timing/total_run_sec": time.perf_counter() - t_run0})
+    total_run_sec = time.perf_counter() - t_run0
+    training_stats["total_wall_seconds"] = float(total_run_sec)
+    if checkpoint_dir is not None:
+        final_ckpt = _save_incremental_checkpoint(
+            model,
+            replay,
+            learned,
+            thresholds,
+            eval_records,
+            training_stats,
+            str(checkpoint_dir / "final.pt"),
+            cfg,
+            growth_reports=getattr(trainer, "class_reports", {}),
+            replay_diagnostics=replay_diagnostics_records,
+            threshold_history=threshold_history,
+        )
+        checkpoint_paths["final"] = str(final_ckpt)
+    logger.log_metrics({"timing/total_run_sec": total_run_sec})
     logger.finish()
     return {
         "model": model,
+        "datamodule": dm,
         "trainer": trainer,
         "replay": replay,
         "training_stats": training_stats,
         "growth_reports": getattr(trainer, "class_reports", {}),
         "threshold_history": threshold_history,
         "eval_records": eval_records,
+        "replay_diagnostics": replay_diagnostics_records,
         "optimizer_diagnostics": getattr(trainer, "diagnostics", {}),
+        "checkpoint_paths": checkpoint_paths,
+        "dataset_manifest": dm.dataset_manifest() if hasattr(dm, "dataset_manifest") else {},
     }
 
 

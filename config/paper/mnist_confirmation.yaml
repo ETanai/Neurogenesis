@@ -1,0 +1,235 @@
+description: "Frozen 10-seed MNIST factorial confirmation with exact dynamic NDL-to-CL capacity matching and isolated train/val/test splits."
+evidence_tier: confirmatory
+allow_unresolved_record: true
+repetitions: 10
+seed:
+  base: 100
+  strategy: sequential
+
+claims_file: config/paper/claims.yaml
+
+mlflow:
+  experiment_name: neurogenesis-paper-mnist-confirmation
+  run_name_prefix: mnist_confirmation
+
+runs:
+  - name: ndl_dataset_oracle
+    description: "NDL + original-data oracle replay."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=true
+      - experiment.threshold.refresh_samples_per_class=1024
+      - experiment.threshold.refresh_source=dataset
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[4,5,2,3]
+      - neurogenesis.max_nodes_stream=null
+  - name: cl_dataset_oracle
+    description: "Exact endpoint-capacity-matched CL + original-data oracle replay."
+    control_size_from: ndl_dataset_oracle
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - training.incremental_epochs=3
+      - experiment.threshold.percentile=0.985
+      - experiment.regime=cl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+  - name: ndl_intrinsic
+    description: "NDL + full-covariance Gaussian intrinsic replay (primary paper condition)."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=true
+      - experiment.threshold.refresh_samples_per_class=1024
+      - experiment.threshold.refresh_source=replay
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=intrinsic
+      - replay.reuse_previous_stats=true
+      - replay.ir_sampling_mode=gaussian_full
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[4,5,2,3]
+      - neurogenesis.max_nodes_stream=null
+  - name: cl_intrinsic
+    description: "Exact endpoint-capacity-matched CL + full-covariance Gaussian intrinsic replay."
+    control_size_from: ndl_intrinsic
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - training.incremental_epochs=3
+      - experiment.threshold.percentile=0.985
+      - experiment.regime=cl_ir
+      - replay.enabled=true
+      - replay.mode=intrinsic
+      - replay.reuse_previous_stats=true
+      - replay.ir_sampling_mode=gaussian_full
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+  - name: ndl_no_replay
+    description: "NDL without replay."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=true
+      - experiment.threshold.refresh_samples_per_class=1024
+      - experiment.threshold.refresh_source=dataset
+      - experiment.regime=ndl
+      - replay.enabled=false
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[4,5,2,3]
+      - neurogenesis.max_nodes_stream=null
+  - name: cl_no_replay
+    description: "Exact endpoint-capacity-matched CL without replay."
+    control_size_from: ndl_no_replay
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - training.incremental_epochs=3
+      - experiment.threshold.percentile=0.985
+      - experiment.regime=cl
+      - replay.enabled=false

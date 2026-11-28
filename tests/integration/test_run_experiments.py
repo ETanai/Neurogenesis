@@ -242,6 +242,46 @@ def test_incremental_checkpoint_resumes_at_completed_class_boundary(tmp_path):
         torch.testing.assert_close(actual, expected)
 
 
+def test_dataset_replay_lightweight_incremental_checkpoint_resume(tmp_path):
+    checkpoint = tmp_path / "dataset_incremental.pt"
+
+    first_cfg = make_toy_cfg()
+    first_cfg.replay.mode = "dataset"
+    first_cfg.neurogenesis.thresholds = [0.0, 0.0]
+    first_cfg.training.incremental_checkpoint_out = str(checkpoint)
+    run(first_cfg)
+    assert checkpoint.is_file()
+
+    saved_payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    assert saved_payload["replay"]["storage"] == "datamodule"
+    assert "stats" not in saved_payload["replay"]
+    assert saved_payload["replay"]["classes"] == [0, 1]
+    assert all(cnt > 0 for cnt in saved_payload["replay"]["counts"].values())
+
+    resumed_cfg = make_toy_cfg()
+    resumed_cfg.replay.mode = "dataset"
+    resumed_cfg.neurogenesis.thresholds = [0.0, 0.0]
+    resumed_cfg.experiment.incremental_classes = [1, 2]
+    resumed_cfg.training.incremental_checkpoint = str(checkpoint)
+    resumed_cfg.training.incremental_checkpoint_out = str(checkpoint)
+    resumed = run(resumed_cfg)
+
+    uninterrupted_cfg = make_toy_cfg()
+    uninterrupted_cfg.replay.mode = "dataset"
+    uninterrupted_cfg.neurogenesis.thresholds = [0.0, 0.0]
+    uninterrupted_cfg.experiment.incremental_classes = [1, 2]
+    uninterrupted = run(uninterrupted_cfg)
+    uninterrupted["model"]._plastic_to_mature()
+
+    assert set(resumed["replay"].available_classes()) == {0, 1, 2}
+    assert resumed["model"].hidden_sizes == uninterrupted["model"].hidden_sizes
+    for expected, actual in zip(
+        uninterrupted["model"].state_dict().values(),
+        resumed["model"].state_dict().values(),
+    ):
+        torch.testing.assert_close(actual, expected)
+
+
 def test_incremental_checkpoint_rejects_non_prefix_stream(tmp_path):
     checkpoint = tmp_path / "incremental.pt"
     first_cfg = make_toy_cfg()

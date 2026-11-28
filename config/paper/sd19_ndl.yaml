@@ -9,13 +9,13 @@ mlflow:
   run_name_prefix: sd19_ndl
 
 runs:
-  - name: ndl
+  - name: ndl_dataset
     description: "SD-19 neurogenesis using dataset replay buffer."
     overrides:
       - data=sd19
       - experiment=sd19_incremental
       - model.hidden_sizes=[1000,500,250,50]
-      - experiment.regime=ndl
+      - experiment.regime=ndl_ir
       - replay.enabled=true
       - replay.mode=dataset
       - neurogenesis.thresholds=null

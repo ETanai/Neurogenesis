@@ -1304,3 +1304,149 @@ def test_invalid_stability_schedule_rejected():
             max_outliers=1,
             stability_schedule="shuffle_everything",
         )
+
+
+def test_next_layer_stability_does_not_double_scale_lr(monkeypatch):
+    torch.manual_seed(3)
+    ae = NGAutoEncoder(
+        input_dim=4,
+        hidden_sizes=[2, 2],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    recorded_lrs: list[tuple[str, int, set[float]]] = []
+
+    orig_plast = ae._optim_plasticity
+    orig_stab = ae._optim_stability
+    orig_next_plast = ae._optim_next_level_plasticity
+
+    def spy_plast(level, lr):
+        opt = orig_plast(level, lr)
+        recorded_lrs.append(("plasticity", level, {float(g["lr"]) for g in opt.param_groups}))
+        return opt
+
+    def spy_stab(level, lr, **kwargs):
+        opt = orig_stab(level, lr, **kwargs)
+        recorded_lrs.append(("stability", level, {float(g["lr"]) for g in opt.param_groups}))
+        return opt
+
+    def spy_next_plast(level, lr):
+        opt = orig_next_plast(level, lr)
+        recorded_lrs.append(("next_layer_plasticity", level, {float(g["lr"]) for g in opt.param_groups}))
+        return opt
+
+    monkeypatch.setattr(ae, "_optim_plasticity", spy_plast)
+    monkeypatch.setattr(ae, "_optim_stability", spy_stab)
+    monkeypatch.setattr(ae, "_optim_next_level_plasticity", spy_next_plast)
+
+    trainer = NeurogenesisTrainer(
+        ae,
+        ir=None,
+        thresholds=[0.0, 10.0],
+        max_nodes=[1, 1],
+        max_outliers=0,
+        base_lr=1e-3,
+        plasticity_epochs=1,
+        stability_epochs=1,
+        next_layer_epochs=1,
+        plasticity_decoder_lr_ratio=0.01,
+        stability_lr_ratio=0.01,
+        next_layer_lr_ratio=0.05,
+        next_layer_optimization="paper_columns",
+        growth_mode="absolute",
+        absolute_new_nodes=1,
+    )
+    loader = DataLoader(TensorDataset(torch.rand(6, 4), torch.zeros(6, dtype=torch.long)), batch_size=3)
+    trainer.learn_class(0, loader)
+
+    assert ("plasticity", 0, {1e-5, 1e-3}) in recorded_lrs
+    assert ("stability", 0, {1e-5}) in recorded_lrs
+    assert ("next_layer_plasticity", 1, {5e-5}) in recorded_lrs
+    assert ("stability", 1, {1e-5}) in recorded_lrs
+
+
+def test_stability_replay_source_frozen_pre_growth_ignores_mid_class_decoder_mutations():
+    from utils.intrinsic_replay import IntrinsicReplay
+
+    torch.manual_seed(5)
+    ae = NGAutoEncoder(
+        input_dim=4,
+        hidden_sizes=[3, 2],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    ir = IntrinsicReplay(ae.encoder, ae.decoder, device=torch.device("cpu"))
+    fit_loader = DataLoader(
+        TensorDataset(torch.rand(8, 4), torch.zeros(8, dtype=torch.long)),
+        batch_size=4,
+    )
+    ir.fit(fit_loader)
+
+    frozen_trainer = NeurogenesisTrainer(
+        ae,
+        ir,
+        thresholds=[10.0, 10.0],
+        max_nodes=[1, 1],
+        max_outliers=1,
+        stability_replay_mode="paper",
+        stability_replay_source="frozen_pre_growth",
+    )
+    live_trainer = NeurogenesisTrainer(
+        ae,
+        ir,
+        thresholds=[10.0, 10.0],
+        max_nodes=[1, 1],
+        max_outliers=1,
+        stability_replay_mode="paper",
+        stability_replay_source="live",
+    )
+
+    frozen_sampler, _ = frozen_trainer._build_replay_sampler(torch.device("cpu"), n_old_classes=1)
+    live_sampler, _ = live_trainer._build_replay_sampler(torch.device("cpu"), n_old_classes=1)
+    assert frozen_sampler is not None and live_sampler is not None
+
+    torch.manual_seed(42)
+    baseline = live_sampler(4)
+
+    ae.add_new_nodes(0, 2)
+    with torch.no_grad():
+        ae.decoder[0].weight_mature.add_(5.0)
+
+    torch.manual_seed(42)
+    frozen_after = frozen_sampler(4)
+    torch.manual_seed(42)
+    live_after = live_sampler(4)
+
+    assert torch.allclose(frozen_after, baseline)
+    assert not torch.allclose(live_after, baseline)
+
+
+def test_get_outliers_uses_no_grad_and_preserves_mode(monkeypatch):
+    ae = NGAutoEncoder(
+        input_dim=4,
+        hidden_sizes=[2],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    grad_flags: list[bool] = []
+    orig_forward_partial = ae.forward_partial
+
+    def spy_forward_partial(x, layer_idx, ret_lat=False):
+        grad_flags.append(torch.is_grad_enabled())
+        return orig_forward_partial(x, layer_idx, ret_lat=ret_lat)
+
+    monkeypatch.setattr(ae, "forward_partial", spy_forward_partial)
+    trainer = NeurogenesisTrainer(ae, None, thresholds=[0.5], max_nodes=[1], max_outliers=0)
+    loader = DataLoader(TensorDataset(torch.rand(4, 4), torch.zeros(4, dtype=torch.long)), batch_size=2)
+
+    ae.eval()
+    trainer._get_outliers(loader, level=0)
+    assert grad_flags and all(flag is False for flag in grad_flags)
+    assert ae.training is False
+
+    ae.train()
+    trainer._get_outliers(loader, level=0)
+    assert ae.training is True

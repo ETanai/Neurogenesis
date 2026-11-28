@@ -109,19 +109,20 @@ class NGLinear(nn.Module):
             raise ValueError("num_new must be positive")
 
         device = self.weight_mature.device
+        dtype = self.weight_mature.dtype
         in_f = self.in_features
 
         # 1) Create a new Parameter that pads the old plastic block
         if self.weight_plastic is None:
-            old_w = torch.empty((0, in_f), device=device)
-            old_b = torch.empty((0,), device=device)
+            old_w = torch.empty((0, in_f), device=device, dtype=dtype)
+            old_b = torch.empty((0,), device=device, dtype=dtype)
         else:
             old_w = self.weight_plastic.data
             old_b = self.bias_plastic.data
 
         # new block
-        new_w_block = torch.empty((num_new, in_f), device=device)
-        new_b_block = torch.empty((num_new,), device=device)
+        new_w_block = torch.empty((num_new, in_f), device=device, dtype=dtype)
+        new_b_block = torch.empty((num_new,), device=device, dtype=dtype)
         nn.init.kaiming_uniform_(new_w_block, a=math.sqrt(5))
         nn.init.zeros_(new_b_block)
 
@@ -199,23 +200,36 @@ class NGLinear(nn.Module):
         for p in self.parameters_plastic():
             yield p
 
-    def adjust_input_size(self, num_new_inputs: int) -> None:
+    def adjust_input_size(self, num_new_inputs: int, *, init_scale: float = 1.0) -> None:
         if num_new_inputs <= 0:
             return
+        init_scale = float(init_scale)
+        if init_scale < 0.0:
+            raise ValueError("init_scale must be non-negative")
 
         device = self.weight_mature.device
         old_in = self.in_features
         new_in = old_in + num_new_inputs
         self.in_features = new_in
-        self._last_new_input_start = old_in
-        self._last_new_input_count = int(num_new_inputs)
+        if self._last_new_input_start is None or self._last_new_input_count <= 0:
+            self._last_new_input_start = old_in
+            self._last_new_input_count = int(num_new_inputs)
+        else:
+            self._last_new_input_count += int(num_new_inputs)
+
+        # Scale appended columns by the full receiving fan_in (not num_new_inputs
+        # alone), matching kaiming_uniform_(a=sqrt(5)) on a full Linear layer.
+        bound = (1.0 / math.sqrt(new_in)) * init_scale
 
         # helper to rebuild a block entirely
         def rebuild_block(old_param: nn.Parameter) -> nn.Parameter:
             old_data = old_param.data
             out_f, _ = old_data.shape
-            extra = torch.empty((out_f, num_new_inputs), device=device)
-            nn.init.kaiming_uniform_(extra, a=math.sqrt(5))
+            extra = torch.empty((out_f, num_new_inputs), device=device, dtype=old_data.dtype)
+            if bound == 0.0:
+                extra.zero_()
+            else:
+                extra.uniform_(-bound, bound)
             new_data = torch.cat([old_data, extra], dim=1)
             return nn.Parameter(new_data, requires_grad=old_param.requires_grad)
 
@@ -224,6 +238,10 @@ class NGLinear(nn.Module):
         # 2) plastic weights (if any)
         if self.weight_plastic is not None:
             self.weight_plastic = rebuild_block(self.weight_plastic)
+
+    def clear_new_input_span(self) -> None:
+        self._last_new_input_start = None
+        self._last_new_input_count = 0
 
     def last_new_input_slice(self) -> slice | None:
         if self._last_new_input_start is None or self._last_new_input_count <= 0:

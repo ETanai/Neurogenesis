@@ -241,3 +241,47 @@ def test_intrinsic_replay_filter_falls_back_when_acceptance_is_low():
     latents = replay.sample_latent(0, 6)
 
     assert latents.shape == (6, 2)
+
+
+def test_snapshot_for_stabilization_freezes_decoder_and_tracks_parent_counts():
+    torch.manual_seed(43)
+    x = torch.rand(8, 4)
+    y = torch.tensor([0] * 4 + [1] * 4)
+    encoder = nn.Sequential(nn.Linear(4, 2))
+    decoder = nn.Sequential(nn.Linear(2, 4), nn.Sigmoid())
+    replay = IntrinsicReplay(encoder, decoder, device=torch.device("cpu"))
+    replay.fit(DataLoader(TensorDataset(x, y), batch_size=4))
+
+    snapshot = replay.snapshot_for_stabilization()
+    torch.manual_seed(77)
+    before = snapshot.sample_images(0, 4)
+
+    with torch.no_grad():
+        decoder[0].weight.zero_()
+
+    torch.manual_seed(77)
+    after = snapshot.sample_images(0, 4)
+    assert torch.allclose(before, after)
+    assert replay.generated_counts[0] == 8
+
+
+def test_diagnostic_counter_isolated_from_training_counts():
+    torch.manual_seed(47)
+    x = torch.rand(6, 4)
+    y = torch.tensor([0, 0, 0, 1, 1, 1])
+    loader = DataLoader(TensorDataset(x, y), batch_size=3)
+
+    ds_replay = DatasetReplay(input_dim=4)
+    ds_replay.fit(loader)
+    ds_replay.sample_images(0, 2)
+    ds_replay.sample_images(0, 5, counter="diagnostic")
+    assert ds_replay.describe()[0]["generated_count"] == 2.0
+    assert ds_replay.describe()[0]["diagnostic_generated_count"] == 5.0
+
+    enc = nn.Sequential(nn.Linear(4, 2))
+    dec = nn.Sequential(nn.Linear(2, 4), nn.Sigmoid())
+    ir_replay = IntrinsicReplay(enc, dec, device=torch.device("cpu"))
+    ir_replay.fit(loader)
+    ir_replay.sample_image_tensors(0, 3, view_shape=(1, 2, 2), counter="diagnostic")
+    assert ir_replay.generated_counts == {}
+    assert ir_replay.diagnostic_generated_counts[0] == 3

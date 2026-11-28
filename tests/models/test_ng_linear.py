@@ -150,3 +150,24 @@ def test_adjust_input_size_preserves_existing_weights_and_adds_columns():
     assert torch.count_nonzero(layer.weight_old[:, 3:]).item() > 0
     assert torch.count_nonzero(layer.weight_new[:, 3:]).item() > 0
     assert layer.last_new_input_slice() == slice(3, 5)
+
+
+def test_adjust_input_size_scales_with_full_fan_in_and_accumulates_span():
+    import math
+
+    torch.manual_seed(0)
+    layer = NGLinear(in_features=200, out_features_old=32, out_features_new=0)
+    layer.adjust_input_size(1)
+    layer.adjust_input_size(1)
+
+    assert layer.in_features == 202
+    assert layer.last_new_input_slice() == slice(200, 202)
+    assert layer.weight_old[:, 200].abs().max().item() <= (1.0 / math.sqrt(201)) + 1e-7
+    assert layer.weight_old[:, 201].abs().max().item() <= (1.0 / math.sqrt(202)) + 1e-7
+
+    layer.adjust_input_size(2, init_scale=0.0)
+    assert layer.last_new_input_slice() == slice(200, 204)
+    assert torch.count_nonzero(layer.weight_old[:, 202:]).item() == 0
+
+    layer.clear_new_input_span()
+    assert layer.last_new_input_slice() is None

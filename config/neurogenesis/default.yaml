@@ -60,13 +60,16 @@ global_coupling:
   replay: stability      # stability = current class plus previous-class replay
   early_stop: null
 
-# Phase lengths (in optimizer steps) for neurogenesis training cycles.
+# Phase lengths (in full data epochs) for neurogenesis training cycles.
 plasticity_epochs: 500         # allow weights to adapt freely
 stability_epochs: 500          # consolidate before evaluating new neurons
 next_layer_epochs: 500         # train once the next layer has new neurons
 plasticity_decoder_lr_ratio: 0.01  # decoder LR during plasticity relative to base_lr
+plasticity_new_decoder_lr_mode: decoder_ratio  # decoder_ratio or full_lr (Sec. IV-A new mirror-decoder columns at base_lr)
+new_decoder_column_init_scale: 1.0  # multiplier on full-fan_in uniform bound for appended mirror-decoder columns
 stability_lr_ratio: 0.01           # all-weight LR during stability relative to base_lr
-next_layer_lr_ratio: 0.01          # next-layer training LR relative to base_lr
+next_layer_lr_ratio: 0.01          # next-layer plasticity LR relative to base_lr
+next_layer_stability_lr_ratio: null  # null reuses stability_lr_ratio explicitly without double scaling
 next_layer_optimization: broad     # broad or paper_columns; paper_columns trains only newly added next-layer columns
 
 factor_max_new_nodes: 0.2      # fraction of max_nodes eligible for creation
@@ -115,6 +118,7 @@ early_stop_by_phase_and_level: {}
 #   paper          -> per_class_ratio * batch_size from each previously learned class
 #   only           -> debugging mode; use replay only (not paper-accurate)
 stability_replay_mode: ratio
+stability_replay_source: frozen_pre_growth  # frozen_pre_growth (Algorithm 1 AE_StableTrain) or live
 stability_replay_ratio: 1.0
 stability_replay_ratio_base: 1.0
 stability_replay_ratio_max: 4.0

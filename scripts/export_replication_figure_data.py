@@ -8,7 +8,9 @@ repository's plotting implementation.
 
 from __future__ import annotations
 
+import argparse
 import csv
+import hashlib
 import json
 import math
 import statistics
@@ -122,11 +124,176 @@ def _json_cell(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
-def main() -> None:
+def _load_bundle_fallback() -> dict[str, Any] | None:
+    bundle_path = (
+        ROOT / "docs" / "figures" / "replication" / "data" / "replication_figure_base_data.json"
+    )
+    if bundle_path.is_file():
+        return json.loads(bundle_path.read_text(encoding="utf-8"))
+    return None
+
+
+def _export_from_campaign(campaign_dir: Path, output_dir: Path) -> None:
+    """Export standalone campaign artifacts and verify pairing, capacity equality, and statuses."""
+    campaign_dir = campaign_dir.expanduser().resolve()
+    output_dir = output_dir.expanduser().resolve()
+    campaign_manifest_path = campaign_dir / "campaign_manifest.json"
+    if not campaign_manifest_path.is_file():
+        raise FileNotFoundError(f"Missing campaign_manifest.json in {campaign_dir}")
+    campaign_manifest = json.loads(campaign_manifest_path.read_text(encoding="utf-8"))
+
+    counts = campaign_manifest.get("counts") or {}
+    expected_total = int(counts.get("total", 0))
+    completed_count = int(counts.get("completed", 0))
+    failed_count = int(counts.get("failed", 0))
+    manifest_runs = campaign_manifest.get("runs") or []
+    if (
+        expected_total <= 0
+        or completed_count != expected_total
+        or failed_count > 0
+        or len(manifest_runs) != expected_total
+    ):
+        raise ValueError(
+            f"Campaign {campaign_dir.name} is incomplete or inconsistent: counts={counts}, runs={len(manifest_runs)}"
+        )
+
+    run_manifests: dict[str, dict[str, Any]] = {}
+    eval_rows: list[dict[str, Any]] = []
+    growth_rows: list[dict[str, Any]] = []
+    replay_rows: list[dict[str, Any]] = []
+    qual_rows: list[dict[str, Any]] = []
+
+    for rm_summary in manifest_runs:
+        run_id = str(rm_summary.get("run_id"))
+        run_dir = campaign_dir / run_id
+        rm_path = run_dir / "run_manifest.json"
+        if not rm_path.is_file():
+            raise FileNotFoundError(f"Missing run_manifest.json for {run_id}")
+        rm = json.loads(rm_path.read_text(encoding="utf-8"))
+        if rm.get("status") != "completed":
+            raise ValueError(f"Cannot export incomplete run {run_id} (status={rm.get('status')!r})")
+
+        final_ckpt = run_dir / "checkpoints" / "final.pt"
+        rec_sha = ((rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
+        if not final_ckpt.is_file() or not rec_sha:
+            raise ValueError(f"Run {run_id} is missing verified checkpoints/final.pt hash.")
+        with final_ckpt.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != rec_sha:
+                raise ValueError(f"Final checkpoint SHA-256 mismatch for {run_id}")
+
+        eval_csv_path = run_dir / "evaluation_trajectory.csv"
+        if not eval_csv_path.is_file():
+            raise FileNotFoundError(f"Missing evaluation_trajectory.csv for {run_id}")
+        with eval_csv_path.open(encoding="utf-8", newline="") as fh:
+            run_eval_rows = list(csv.DictReader(fh))
+        if not run_eval_rows:
+            raise ValueError(f"Run {run_id} has zero rows in evaluation_trajectory.csv")
+        eval_rows.extend(run_eval_rows)
+
+        run_manifests[run_id] = rm
+
+        for csv_name, target_list in (
+            ("growth_trajectory.csv", growth_rows),
+            ("replay_diagnostics.csv", replay_rows),
+            ("qualitative_manifest.csv", qual_rows),
+        ):
+            p = run_dir / csv_name
+            if p.is_file():
+                with p.open(encoding="utf-8", newline="") as fh:
+                    target_list.extend(csv.DictReader(fh))
+
+    # Verify exact capacity equality and split hash parity for all paired runs
+    for run_id, rm in run_manifests.items():
+        source_id = rm.get("source_ndl_run_id")
+        if source_id:
+            if source_id not in run_manifests:
+                raise ValueError(f"Run {run_id} references missing source NDL run {source_id}")
+            source_rm = run_manifests[source_id]
+            if rm.get("final_widths") != source_rm.get("final_widths"):
+                raise ValueError(
+                    f"Capacity mismatch between {run_id} ({rm.get('final_widths')}) "
+                    f"and {source_id} ({source_rm.get('final_widths')})"
+                )
+            if rm.get("parameter_count") != source_rm.get("parameter_count"):
+                raise ValueError(
+                    f"Parameter count mismatch between {run_id} ({rm.get('parameter_count')}) "
+                    f"and {source_id} ({source_rm.get('parameter_count')})"
+                )
+            if rm.get("seed") != source_rm.get("seed"):
+                raise ValueError(f"Seed mismatch between {run_id} and {source_id}")
+            rm_splits = (rm.get("dataset_manifest") or {}).get("split_sha256")
+            src_splits = (source_rm.get("dataset_manifest") or {}).get("split_sha256")
+            if rm_splits != src_splits:
+                raise ValueError(
+                    f"Dataset split_sha256 mismatch between {run_id} ({rm_splits}) and {source_id} ({src_splits})"
+                )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    for out_name, rows_list in (
+        ("campaign_evaluation_trajectory.csv", eval_rows),
+        ("campaign_growth_trajectory.csv", growth_rows),
+        ("campaign_replay_diagnostics.csv", replay_rows),
+        ("campaign_qualitative_manifest.csv", qual_rows),
+    ):
+        if rows_list:
+            fields = list(rows_list[0].keys())
+            with (output_dir / out_name).open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows_list)
+
+    summary_bundle = {
+        "schema_version": 1,
+        "campaign_id": campaign_manifest.get("campaign_id", campaign_dir.name),
+        "campaign_manifest": campaign_manifest,
+        "runs": run_manifests,
+        "row_counts": {
+            "evaluation_trajectory": len(eval_rows),
+            "growth_trajectory": len(growth_rows),
+            "replay_diagnostics": len(replay_rows),
+            "qualitative_manifest": len(qual_rows),
+        },
+    }
+    (output_dir / "campaign_export_bundle.json").write_text(
+        json.dumps(summary_bundle, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    global OUTPUT
+    if argv is not None:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument(
+            "--campaign",
+            type=Path,
+            default=None,
+            help="Optional standalone campaign directory (e.g., outputs/replication/smoke_v1)",
+        )
+        parser.add_argument(
+            "--output",
+            type=Path,
+            default=None,
+            help="Optional output directory for exported portable files",
+        )
+        args = parser.parse_args(argv)
+        if args.output is not None:
+            OUTPUT = args.output.expanduser().resolve()
+        if args.campaign is not None:
+            _export_from_campaign(args.campaign, OUTPUT)
+            return
+
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    aggregate_rows = _load(AGGREGATE)
+    fallback = _load_bundle_fallback()
+    if AGGREGATE.is_file():
+        aggregate_rows = _load(AGGREGATE)
+        raw = _mnist_raw()
+    elif fallback is not None and "mnist" in fallback:
+        aggregate_rows = fallback["mnist"]["aggregate"]
+        raw = fallback["mnist"]["seed_observations"]
+    else:
+        raise FileNotFoundError(AGGREGATE)
     aggregate = {row["condition"]: row for row in aggregate_rows}
-    raw = _mnist_raw()
     for condition in ORDER:
         seeds = sorted(int(row["seed"]) for row in raw[condition])
         if seeds != list(range(42, 52)):
@@ -244,7 +411,12 @@ def main() -> None:
         ["replay_regime", "metric", "ndl_mean", "cl_mean", "ndl_over_cl"],
     )
 
-    sd19 = _load(SD19_SUMMARY)
+    if SD19_SUMMARY.is_file():
+        sd19 = _load(SD19_SUMMARY)
+    elif fallback is not None and "sd19" in fallback:
+        sd19 = fallback["sd19"]["seed_observations"]
+    else:
+        raise FileNotFoundError(SD19_SUMMARY)
     sd19_indexed = {(row["condition"], int(row["seed"])): row for row in sd19}
     expected_sd19 = {
         (condition, seed)
@@ -349,7 +521,12 @@ def main() -> None:
         ["dataset", "replay_regime", "metric", "cl_mean", "ndl_mean", "ndl_over_cl"],
     )
 
-    resources = _load(RESOURCE_SUMMARY)
+    if RESOURCE_SUMMARY.is_file():
+        resources = _load(RESOURCE_SUMMARY)
+    elif fallback is not None and "training_resources" in fallback:
+        resources = fallback["training_resources"]["seed_observations"]
+    else:
+        raise FileNotFoundError(RESOURCE_SUMMARY)
     resource_fields = sorted({key for row in resources for key in row if key not in {"overrides"}})
     resource_csv = [
         {**row, "final_widths": _json_cell(row["final_widths"])} for row in resources
@@ -382,7 +559,14 @@ def main() -> None:
         ["replay_regime", "metric", "ndl_value", "standard_value", "ndl_over_standard"],
     )
 
-    pc_rows = _load(PREDICTIVE_CODING_ROOT / "comparison_rows.json")
+    if (PREDICTIVE_CODING_ROOT / "comparison_rows.json").is_file():
+        pc_rows = _load(PREDICTIVE_CODING_ROOT / "comparison_rows.json")
+        pc_aggregate = _load(PREDICTIVE_CODING_ROOT / "aggregate.json")
+    elif fallback is not None and "predictive_coding_extension" in fallback:
+        pc_rows = fallback["predictive_coding_extension"]["seed_observations"]
+        pc_aggregate = fallback["predictive_coding_extension"]["aggregate"]
+    else:
+        raise FileNotFoundError(PREDICTIVE_CODING_ROOT / "comparison_rows.json")
     pc_seed_rows = []
     for row in pc_rows:
         diagnostics = row.get("optimizer_diagnostics") or {}
@@ -414,7 +598,6 @@ def main() -> None:
         "weight_displacement_l2",
     ]
     _write_csv("predictive_coding_seed_metrics.csv", pc_seed_rows, pc_seed_fields)
-    pc_aggregate = _load(PREDICTIVE_CODING_ROOT / "aggregate.json")
     pc_aggregate_rows = [
         {
             "condition": row["condition"],
@@ -446,6 +629,17 @@ def main() -> None:
         if source.resolve() != destination.resolve():
             destination.write_bytes(source.read_bytes())
 
+    if OPTIMIZATION_NDL.is_file() and OPTIMIZATION_PC.is_file() and OPTIMIZATION_CL.is_file():
+        post_rep_opt = {
+            "ndl_screen_and_full": _load(OPTIMIZATION_NDL),
+            "predictive_coding_corrected_screen": _load(OPTIMIZATION_PC),
+            "optimized_ndl_matched_controls": _load(OPTIMIZATION_CL),
+        }
+    elif fallback is not None and "post_replication_optimization" in fallback:
+        post_rep_opt = fallback["post_replication_optimization"]
+    else:
+        raise FileNotFoundError(OPTIMIZATION_NDL)
+
     bundle = {
         "schema_version": 1,
         "description": "Portable base observations and summaries for all replication-report figures.",
@@ -456,11 +650,7 @@ def main() -> None:
             "aggregate": pc_aggregate,
             "seed_observations": pc_rows,
         },
-        "post_replication_optimization": {
-            "ndl_screen_and_full": _load(OPTIMIZATION_NDL),
-            "predictive_coding_corrected_screen": _load(OPTIMIZATION_PC),
-            "optimized_ndl_matched_controls": _load(OPTIMIZATION_CL),
-        },
+        "post_replication_optimization": post_rep_opt,
     }
     (OUTPUT / "replication_figure_base_data.json").write_text(
         json.dumps(bundle, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -508,4 +698,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+
+    main(_sys.argv[1:])
