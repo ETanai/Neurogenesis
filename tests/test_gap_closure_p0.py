@@ -804,6 +804,41 @@ def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path)
         analyze(campaign)
     primary_csv.write_text(primary_saved, encoding="utf-8")
 
+    # Malformed CSV fields (blank run_id, blank unresolved_outliers) and missing final_widths must fail
+    bad_blank_id = _row("ndl_intrinsic_seed_100", 1, 1, 30, 20, 1, "outlier_quota_reached", False)
+    bad_blank_id["run_id"] = ""
+    with primary_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_intrinsic_seed_100", 0, 0, 5, 5, 0, "outlier_quota_reached", False))
+        w.writerow(bad_blank_id)
+    with pytest.raises(ValueError, match="Mismatched or blank run_id"):
+        analyze(campaign)
+
+    bad_unres = _row("ndl_intrinsic_seed_100", 1, 1, 30, 20, 1, "outlier_quota_reached", False)
+    bad_unres["unresolved_outliers"] = ""
+    with primary_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_intrinsic_seed_100", 0, 0, 5, 5, 0, "outlier_quota_reached", False))
+        w.writerow(bad_unres)
+    with pytest.raises(ValueError, match="unresolved_outliers"):
+        analyze(campaign)
+    primary_csv.write_text(primary_saved, encoding="utf-8")
+
+    from scripts.analyze_replication_campaign import _organic_growth_summary
+
+    manifest_file = campaign / "ndl_intrinsic_seed_100" / "run_manifest.json"
+    saved_manifest = manifest_file.read_text(encoding="utf-8")
+    m_obj = json.loads(saved_manifest)
+    m_obj["final_widths"] = []
+    manifest_file.write_text(json.dumps(m_obj), encoding="utf-8")
+    cm_obj = json.loads((campaign / "campaign_manifest.json").read_text(encoding="utf-8"))
+    reg_obj = yaml.safe_load((campaign / "claims.yaml").read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="Missing final_widths"):
+        _organic_growth_summary(campaign, cm_obj, reg_obj)
+    manifest_file.write_text(saved_manifest, encoding="utf-8")
+
 
 def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
     tmp_path: Path, patched_mnist, monkeypatch
@@ -943,6 +978,188 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
         resume=True,
         source_git={"git_commit": "commit_aaa", "git_dirty": False},
     )
+
+    # Changed live dataset split hash must be rejected rather than mixing splits on resume
+    rm_path = out_dir / "cl_no_replay_seed_100" / "run_manifest.json"
+    rm_obj = json.loads(rm_path.read_text(encoding="utf-8"))
+    rm_obj["dataset_manifest"]["split_sha256"] = {"train": "changed", "val": "changed", "test": "changed"}
+    rm_path.write_text(json.dumps(rm_obj), encoding="utf-8")
+    with pytest.raises(ValueError, match="live dataset split_sha256"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_aaa", "git_dirty": False},
+        )
+
+
+def test_run_paper_config_resume_handles_incremental_checkpoint_grown_widths(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import scripts.run_paper_config as rpc
+    import yaml
+
+    from models.ng_autoencoder import NGAutoEncoder
+
+    # Save a standalone grown incremental checkpoint matching MNIST base classes [1, 7]
+    ckpt_path = tmp_path / "grown_base.pt"
+    grown_ae = NGAutoEncoder(
+        input_dim=784,
+        hidden_sizes=[202, 100, 75, 20],
+        activation="relu",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    torch.save(
+        {
+            "state_dict": grown_ae.state_dict(),
+            "hidden_sizes": [202, 100, 75, 20],
+            "input_dim": 784,
+            "base_classes": [1, 7],
+            "learned": [1, 7],
+            "thresholds": [0.05, 0.05, 0.05, 0.05],
+            "eval_records": [],
+            "training_stats": {},
+            "replay_mode": "intrinsic",
+            "replay": None,
+            "growth_reports": {},
+            "replay_diagnostics": [],
+            "threshold_history": [],
+        },
+        ckpt_path,
+    )
+
+    out_dir = tmp_path / "inc_ckpt_resume"
+    cfg_path = tmp_path / "mini_inc_resume.yaml"
+    cfg_data = {
+        "description": "Incremental checkpoint resume equivalence test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_inc_resume"},
+        "runs": [
+            {
+                "name": "cl_no_replay",
+                "description": "Resume from checkpoint",
+                "overrides": [
+                    "data=mnist",
+                    "data.validation_fraction=0.25",
+                    "data.split_seed=20260819",
+                    "data.test_during_training=false",
+                    "experiment=mnist_incremental",
+                    "experiment.base_classes=[1,7]",
+                    "experiment.incremental_classes=[0]",
+                    "experiment.incremental_train_limit_per_class=4",
+                    "experiment.regime=cl",
+                    "replay.enabled=false",
+                    f"training.incremental_checkpoint={ckpt_path.as_posix()}",
+                    "training.pretrain_epochs=1",
+                    "training.incremental_epochs=1",
+                    "logging.mlflow.enabled=false",
+                ],
+            }
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    run_from_config(
+        cfg_path,
+        output_dir=out_dir,
+        resume=False,
+        source_git={"git_commit": "commit_inc", "git_dirty": False},
+    )
+
+    monkeypatch.setattr(
+        rpc,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not re-run")),
+    )
+    run_from_config(
+        cfg_path,
+        output_dir=out_dir,
+        resume=True,
+        source_git={"git_commit": "commit_inc", "git_dirty": False},
+    )
+
+
+def test_evaluate_campaign_test_rejects_partial_campaign(tmp_path: Path, patched_mnist):
+    import yaml
+
+    out_dir = tmp_path / "partial_eval"
+    cfg_path = tmp_path / "mini_two_conds.yaml"
+    base_overrides = [
+        "data=mnist",
+        "data.validation_fraction=0.25",
+        "data.split_seed=20260819",
+        "data.test_during_training=false",
+        "experiment=mnist_incremental",
+        "experiment.base_classes=[1,7]",
+        "experiment.incremental_classes=[0]",
+        "experiment.incremental_train_limit_per_class=4",
+        "experiment.regime=cl",
+        "replay.enabled=false",
+        "training.pretrain_epochs=1",
+        "training.incremental_epochs=1",
+        "logging.mlflow.enabled=false",
+    ]
+    cfg_data = {
+        "description": "Two-condition partial campaign rejection test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_partial"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": base_overrides},
+            {"name": "cl_no_replay_b", "description": "Cond B", "overrides": base_overrides},
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    # Run only the first condition, leaving the manifest as a partial campaign
+    from scripts.run_experiments import run as real_run
+
+    run1_cfg = _compose_cfg([*base_overrides, "seed=100"])
+    run1_dir = out_dir / "cl_no_replay_seed_100"
+    run1_cfg.training.checkpoint_dir = str(run1_dir / "checkpoints")
+    res1 = real_run(run1_cfg)
+    rm1 = write_run_artifacts(
+        run_dir=run1_dir,
+        campaign_id="partial_eval",
+        run_id="cl_no_replay_seed_100",
+        condition="cl_no_replay",
+        seed=100,
+        cfg=run1_cfg,
+        status="completed",
+        started_at="2026-11-28T16:00:00Z",
+        completed_at="2026-11-28T16:00:05Z",
+        elapsed_seconds=5.0,
+        result=res1,
+    )
+    local_cfg = out_dir / "campaign_config.yaml"
+    local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # 1) Partial manifest produced with expected_run_ids / pending count must fail
+    update_campaign_manifest(
+        campaign_dir=out_dir,
+        campaign_id="partial_eval",
+        config_path=local_cfg,
+        run_manifests=[rm1],
+        expected_run_ids=["cl_no_replay_seed_100", "cl_no_replay_b_seed_100"],
+    )
+    with pytest.raises(ValueError, match="incomplete or has failed runs"):
+        evaluate_campaign_test(out_dir)
+
+    # 2) Even if expected_run_ids is omitted and counts.total=1, frozen config roster rejects it
+    update_campaign_manifest(
+        campaign_dir=out_dir,
+        campaign_id="partial_eval",
+        config_path=local_cfg,
+        run_manifests=[rm1],
+    )
+    with pytest.raises(ValueError, match="incomplete against frozen config"):
+        evaluate_campaign_test(out_dir)
 
 
 def test_diagnostic_ir_logging_preserves_training_rng(tmp_path: Path):
@@ -1149,7 +1366,7 @@ def test_threshold_refresh_preserves_training_rng_for_dataset_and_replay():
 
 
 def test_dataset_replay_refresh_preserves_generated_counts_in_diagnostics(patched_mnist):
-    from scripts.run_experiments import run
+    from scripts.run_experiments import _bootstrap_replay, run
 
     cfg = _compose_cfg(
         [
@@ -1181,15 +1398,46 @@ def test_dataset_replay_refresh_preserves_generated_counts_in_diagnostics(patche
     assert step_final
     assert any(int(r["generated_count"]) > 0 for r in step_final)
 
+    # Verify preserve_counts=True keeps BOTH train and diagnostic counters, while preserve_counts=False clears both
+    replay.sample_images(1, 2, counter="diagnostic")
+    saved_train = dict(replay.generated_counts)
+    saved_diag = dict(replay.diagnostic_generated_counts)
+    assert sum(saved_diag.values()) > 0
+    _bootstrap_replay(
+        replay,
+        res["datamodule"],
+        [1, 0, 2],
+        batch_size=4,
+        num_workers=0,
+        reset_stats=True,
+        preserve_counts=True,
+    )
+    assert replay.generated_counts == saved_train
+    assert replay.diagnostic_generated_counts == saved_diag
+
+    _bootstrap_replay(
+        replay,
+        res["datamodule"],
+        [1],
+        batch_size=4,
+        num_workers=0,
+        reset_stats=True,
+        preserve_counts=False,
+    )
+    assert replay.generated_counts == {}
+    assert replay.diagnostic_generated_counts == {}
+
 
 def test_run_from_config_resets_cuda_peak_memory_between_conditions(
     tmp_path: Path, patched_mnist, monkeypatch
 ):
     import yaml
+    from omegaconf import open_dict
 
     from scripts.run_gpu_router_campaign import _validation_metrics
 
-    out_dir = tmp_path / "cuda_peak_reset"
+    out_cpu = tmp_path / "cpu_only_visible_gpu"
+    out_cuda = tmp_path / "cuda_peak_reset"
     cfg_path = tmp_path / "mini_two_conds.yaml"
     base_overrides = [
         "data=mnist",
@@ -1240,31 +1488,44 @@ def test_run_from_config_resets_cuda_peak_memory_between_conditions(
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *args, **kwargs: current_peak["alloc"])
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda *args, **kwargs: current_peak["resv"])
 
-    # Keep CPU training unaffected while reporting mocked CUDA peaks across conditions
+    # Keep CPU training unaffected while preserving configured device for artifact metadata
     import scripts.run_paper_config as rpc
     from scripts.run_experiments import run as real_run
 
     def _run_with_real_cpu(cfg):
+        prev_device = cfg.training.device
         cuda_flag["on"] = False
+        with open_dict(cfg):
+            cfg.training.device = "cpu"
         try:
             return real_run(cfg)
         finally:
+            with open_dict(cfg):
+                cfg.training.device = prev_device
             cuda_flag["on"] = True
 
     monkeypatch.setattr(rpc, "run", _run_with_real_cpu)
-    run_from_config(cfg_path, output_dir=out_dir, resume=False, device="cpu")
 
+    # 1) CPU-explicit run must not reset or record CUDA peak stats even when a GPU is visible
+    run_from_config(cfg_path, output_dir=out_cpu, resume=False, device="cpu")
+    assert reset_calls == []
+    cpu_m0 = json.loads((out_cpu / "cl_no_replay_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
+    assert cpu_m0["peak_cuda_allocated_bytes"] is None
+    assert cpu_m0["peak_cuda_reserved_bytes"] is None
+
+    # 2) Auto/CUDA-targeted run must reset peak stats between conditions and log separate peaks
+    run_from_config(cfg_path, output_dir=out_cuda, resume=False, device="auto")
     assert reset_calls == [(0,), (0,)]
-    m0 = json.loads((out_dir / "cl_no_replay_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
-    m1 = json.loads((out_dir / "cl_no_replay_b_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
+    m0 = json.loads((out_cuda / "cl_no_replay_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
+    m1 = json.loads((out_cuda / "cl_no_replay_b_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
     assert m0["peak_cuda_allocated_bytes"] == 1111
     assert m1["peak_cuda_allocated_bytes"] == 2222
     assert m0["peak_process_rss_is_process_lifetime"] is True
     assert m0["shared_process_condition_index"] == 0
     assert m1["shared_process_condition_index"] == 1
 
-    rm0 = json.loads((out_dir / "cl_no_replay_seed_100" / "run_manifest.json").read_text(encoding="utf-8"))
-    val_metrics = _validation_metrics(out_dir / "cl_no_replay_seed_100", rm0)
+    rm0 = json.loads((out_cuda / "cl_no_replay_seed_100" / "run_manifest.json").read_text(encoding="utf-8"))
+    val_metrics = _validation_metrics(out_cuda / "cl_no_replay_seed_100", rm0)
     final_step = val_metrics[len(rm0["class_order"])]
     assert "resources/peak_process_rss_is_process_lifetime" not in final_step
     assert "resources/shared_process_condition_index" not in final_step

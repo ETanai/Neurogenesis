@@ -634,7 +634,23 @@ def test_plasticity_split_decoder_matches_reference_adamw_and_supports_closure()
     torch.testing.assert_close(dec_c.weight_mature, torch.cat([ref2_dec_old, ref2_dec_new], dim=1))
     torch.testing.assert_close(dec_c.bias_mature, ref2_dec_b)
 
-    # 3) old_in == 0 edge case (all decoder mature columns belong to newly added nodes)
+    # PyTorch scheduler compatibility (StepLR checks opt.step.__func__)
+    sched_split = torch.optim.lr_scheduler.StepLR(opt_c, step_size=1, gamma=0.5)
+    sched_ref = torch.optim.lr_scheduler.StepLR(ref2_opt, step_size=1, gamma=0.5)
+    opt_c.step(_closure)
+    ref2_opt.step(_ref_closure)
+    sched_split.step()
+    sched_ref.step()
+    assert sorted(group["lr"] for group in opt_c.param_groups) == pytest.approx(
+        [lr * ratio * 0.5, lr * 0.5, lr * 0.5]
+    )
+    assert {round(group["lr"], 12) for group in opt_c.param_groups} == {
+        round(group["lr"], 12) for group in ref2_opt.param_groups
+    }
+    torch.testing.assert_close(dec_c.weight_mature, torch.cat([ref2_dec_old, ref2_dec_new], dim=1))
+    torch.testing.assert_close(dec_c.bias_mature, ref2_dec_b)
+
+    # 3) old_in == 0 multi-step parity (all decoder mature columns belong to newly added nodes)
     ae_all_new = NGAutoEncoder(
         input_dim=6,
         hidden_sizes=[2],
@@ -645,15 +661,34 @@ def test_plasticity_split_decoder_matches_reference_adamw_and_supports_closure()
     ae_all_new.plasticity_decoder_lr_ratio = ratio
     ae_all_new.plasticity_new_decoder_lr_mode = "full_lr"
     ae_all_new.neurogenesis_weight_decay = wd
+    enc0 = ae_all_new._encoder_layer(0)
     dec0 = ae_all_new._decoder_layer(0)
     dec0._last_new_input_start = 0
     dec0._last_new_input_count = 2
+    ref0_w = torch.nn.Parameter(dec0.weight_mature.detach().clone())
+    ref0_b = torch.nn.Parameter(dec0.bias_mature.detach().clone())
     opt0 = ae_all_new._optim_plasticity(level=0, lr=lr)
-    before0 = dec0.weight_mature.detach().clone()
-    loss0 = ae_all_new.reconstruction_error(ae_all_new.forward_partial(x0, 0), x0).mean()
-    loss0.backward()
-    opt0.step()
-    assert not torch.allclose(dec0.weight_mature, before0)
+    ref0_opt = torch.optim.AdamW(
+        [
+            {"params": [ref0_w], "lr": lr},
+            {"params": [ref0_b], "lr": lr * ratio},
+        ],
+        weight_decay=wd,
+    )
+    for xb in batches:
+        opt0.zero_grad()
+        loss0 = ae_all_new.reconstruction_error(ae_all_new.forward_partial(xb, 0), xb).mean()
+        loss0.backward()
+        opt0.step()
+
+        ref0_opt.zero_grad()
+        z0 = torch.nn.functional.linear(xb, enc0.weight_mature.detach(), enc0.bias_mature.detach())
+        recon0 = torch.sigmoid(torch.nn.functional.linear(z0, ref0_w, ref0_b))
+        ((recon0 - xb) ** 2).mean().backward()
+        ref0_opt.step()
+
+    torch.testing.assert_close(dec0.weight_mature, ref0_w)
+    torch.testing.assert_close(dec0.bias_mature, ref0_b)
 
 
 if __name__ == "__main__":

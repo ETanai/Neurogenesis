@@ -23,7 +23,11 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from scripts.run_paper_config import REPO_ROOT, _generate_seeds, run_from_config
-from utils.replication_artifacts import sha256_file, update_campaign_manifest
+from utils.replication_artifacts import (
+    sha256_file,
+    training_source_sha256,
+    update_campaign_manifest,
+)
 
 if TYPE_CHECKING:
     from gpu_router.worker.context import TrialContext
@@ -91,7 +95,17 @@ def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> 
 
         if not ctx.device.startswith("cuda") or not torch.cuda.is_available():
             raise RuntimeError(f"GPU campaign requires usable CUDA, worker selected {ctx.device}")
-    source_git = {"git_commit": params["commit"], "git_dirty": False}
+    worker_source_sha = training_source_sha256(REPO_ROOT)
+    expected_source_sha = params.get("source_sha256")
+    if expected_source_sha and worker_source_sha != str(expected_source_sha):
+        raise ValueError(
+            f"Worker training source hash mismatch: {worker_source_sha} != {expected_source_sha}"
+        )
+    source_git = {
+        "git_commit": params["commit"],
+        "git_dirty": False,
+        "source_sha256": worker_source_sha,
+    }
 
     with tempfile.TemporaryDirectory(dir=ctx.staging_dir) as scratch:
         campaign = Path(scratch) / params["campaign_id"]
@@ -143,10 +157,14 @@ def _verify_shard(
 ) -> list[dict[str, Any]]:
     manifest = json.loads((directory / "campaign_manifest.json").read_text(encoding="utf-8"))
     expected_ids = {f"{condition}_seed_{seed}" for condition in metadata["conditions"]}
+    expected_source_sha = metadata.get("source_sha256")
+    manifest_source_sha = manifest.get("source_sha256")
     if (
         manifest["campaign_id"] != metadata["campaign_id"]
         or manifest["git_commit"] != metadata["commit"]
         or manifest["git_dirty"]
+        or not manifest_source_sha
+        or (expected_source_sha and manifest_source_sha != expected_source_sha)
         or manifest["config_sha256"] != sha256_file(config_path)
         or manifest["counts"]["completed"] != len(expected_ids)
         or len(manifest["runs"]) != len(expected_ids)
@@ -164,6 +182,7 @@ def _verify_shard(
             or record["status"] != "completed"
             or record["git_commit"] != metadata["commit"]
             or record["git_dirty"]
+            or record.get("source_sha256") != manifest_source_sha
             or sha256_file(run_dir / "resolved_config.yaml") != record["config_sha256"]
         ):
             raise ValueError(f"Invalid run manifest for {run['run_id']}")
@@ -247,13 +266,32 @@ def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Pat
                 run_id = record["run_id"]
                 (shard / run_id).rename(merged / run_id)
             Path(archive_path).unlink()
+        source_shas = {str(rec.get("source_sha256") or "") for rec in manifests}
+        expected_source_sha = str(metadata.get("source_sha256") or "")
+        if len(source_shas) != 1 or "" in source_shas or (
+            expected_source_sha and source_shas != {expected_source_sha}
+        ):
+            raise ValueError(
+                f"Inconsistent or missing source_sha256 across shards: {sorted(source_shas)}"
+            )
+        verified_source_sha = next(iter(source_shas))
+        expected_run_ids = [
+            f"{condition}_seed_{seed}"
+            for seed in metadata["seeds"]
+            for condition in metadata["conditions"]
+        ]
         shutil.copy2(config_path, merged / "campaign_config.yaml")
         update_campaign_manifest(
             campaign_dir=merged,
             campaign_id=campaign.name,
             config_path=merged / "campaign_config.yaml",
             run_manifests=manifests,
-            source_git={"git_commit": metadata["commit"], "git_dirty": False},
+            source_git={
+                "git_commit": metadata["commit"],
+                "git_dirty": False,
+                "source_sha256": verified_source_sha,
+            },
+            expected_run_ids=expected_run_ids,
         )
         merged.rename(campaign)
     return campaign
@@ -313,6 +351,7 @@ def submit(args: argparse.Namespace) -> Path:
         source = Path(temp) / "source"
         source.mkdir()
         _export_commit(revision, source)
+        source_sha = training_source_sha256(source)
         claims_path = source / str(spec.claims_file)
         if (
             sha256_file(source / config_rel) != sha256_file(config_path)
@@ -323,6 +362,7 @@ def submit(args: argparse.Namespace) -> Path:
         metadata = {
             "campaign_id": config_path.stem,
             "commit": revision,
+            "source_sha256": source_sha,
             "config": config_rel,
             "claims_sha256": sha256_file(claims_path),
             "conditions": [str(run.name) for run in spec.runs],
@@ -389,6 +429,7 @@ def submit(args: argparse.Namespace) -> Path:
                 "config": config_rel,
                 "campaign_id": metadata["campaign_id"],
                 "commit": revision,
+                "source_sha256": metadata["source_sha256"],
                 "require_cuda": cloud,
             }
 

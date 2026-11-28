@@ -137,3 +137,124 @@ def test_restore_dataset_location_falls_back_to_local_mnist_cache(tmp_path, monk
     monkeypatch.setenv("MNIST_DATA_DIR", "/custom/mnist")
     ra.restore_dataset_location(cfg)
     assert cfg.data_dir == "/custom/mnist"
+
+
+def test_gpu_router_collect_preserves_worker_source_sha256(tmp_path, monkeypatch):
+    import mlflow.tracking
+
+    config_path = tmp_path / "campaign_config.yaml"
+    config_path.write_text("repetitions: 1\n", encoding="utf-8")
+    claims_text = "primary_mnist_claim: {}\n"
+
+    worker_source_sha = "worker_source_sha_abc123"
+    shard_tar = tmp_path / "worker_shard.tar.gz"
+    shard_dir = tmp_path / "worker_shard"
+    run_id = "ndl_intrinsic_seed_100"
+    ckpt_dir = shard_dir / run_id / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    resolved_cfg = shard_dir / run_id / "resolved_config.yaml"
+    resolved_cfg.write_text("seed: 100\n", encoding="utf-8")
+    claims_file = shard_dir / "claims.yaml"
+    claims_file.write_text(claims_text, encoding="utf-8")
+
+    ckpt_hashes = {}
+    ckpt_paths = {}
+    for stage in ("base", "step_03", "final"):
+        ckpt = ckpt_dir / f"{stage}.pt"
+        ckpt.write_bytes(stage.encode("utf-8"))
+        ckpt_hashes[stage] = sha256_file(ckpt)
+        ckpt_paths[stage] = f"checkpoints/{stage}.pt"
+
+    run_manifest = {
+        "run_id": run_id,
+        "condition": "ndl_intrinsic",
+        "seed": 100,
+        "status": "completed",
+        "git_commit": "commit_worker_1",
+        "git_dirty": False,
+        "source_sha256": worker_source_sha,
+        "config_sha256": sha256_file(resolved_cfg),
+        "base_classes": [1, 7],
+        "class_order": [1, 7, 0],
+        "final_widths": [200, 100],
+        "parameter_count": 1000,
+        "checkpoints": {"paths": ckpt_paths, "sha256": ckpt_hashes},
+    }
+    (shard_dir / run_id / "run_manifest.json").write_text(
+        json.dumps(run_manifest), encoding="utf-8"
+    )
+    campaign_manifest = {
+        "campaign_id": "test_camp",
+        "git_commit": "commit_worker_1",
+        "git_dirty": False,
+        "source_sha256": worker_source_sha,
+        "config_sha256": sha256_file(config_path),
+        "counts": {"completed": 1, "failed": 0, "total": 1},
+        "runs": [{"run_id": run_id}],
+    }
+    (shard_dir / "campaign_manifest.json").write_text(
+        json.dumps(campaign_manifest), encoding="utf-8"
+    )
+
+    with tarfile.open(shard_tar, "w:gz") as archive:
+        for child in sorted(shard_dir.iterdir()):
+            archive.add(child, arcname=child.name)
+
+    metadata = {
+        "campaign_id": "test_camp",
+        "commit": "commit_worker_1",
+        "source_sha256": worker_source_sha,
+        "claims_sha256": sha256_file(claims_file),
+        "conditions": ["ndl_intrinsic"],
+        "seeds": [100],
+        "tracking_uri": f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}",
+        "experiment": "test_camp",
+    }
+
+    # Verify _verify_shard rejects source_sha256 mismatch
+    bad_shard = tmp_path / "bad_shard"
+    with tarfile.open(shard_tar) as archive:
+        archive.extractall(bad_shard, filter="data")
+    bad_cm = json.loads((bad_shard / "campaign_manifest.json").read_text(encoding="utf-8"))
+    bad_cm["source_sha256"] = "wrong_worker_sha"
+    (bad_shard / "campaign_manifest.json").write_text(json.dumps(bad_cm), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unexpected or incomplete campaign archive"):
+        router_campaign._verify_shard(bad_shard, 100, metadata, config_path)
+
+    # Simulate a locally edited collector checkout with a DIFFERENT training_source_sha256()
+    monkeypatch.setattr(ra, "training_source_sha256", lambda *_a, **_kw: "collector_local_dirty_999")
+
+    class _FakeClient:
+        def __init__(self, tracking_uri: str):
+            self.tracking_uri = tracking_uri
+
+        def get_experiment_by_name(self, name: str):
+            return SimpleNamespace(experiment_id="exp1")
+
+        def search_runs(self, exp_ids, max_results=1000):
+            return [
+                SimpleNamespace(
+                    data=SimpleNamespace(
+                        tags={"gpu_router.role": "trial"}, params={"seed": "100"}
+                    ),
+                    info=SimpleNamespace(status="FINISHED", run_id="trial_100"),
+                )
+            ]
+
+        def list_artifacts(self, run_id: str, path: str | None = None):
+            return [SimpleNamespace(path="checkpoints/campaign/campaign.tar.gz", is_dir=False)]
+
+        def download_artifacts(self, run_id: str, artifact_path: str, dst_path: str):
+            dst = Path(dst_path) / "campaign.tar.gz"
+            dst.write_bytes(shard_tar.read_bytes())
+            return str(dst)
+
+    monkeypatch.setattr(mlflow.tracking, "MlflowClient", _FakeClient)
+    monkeypatch.setattr(mlflow, "MlflowClient", _FakeClient)
+
+    out_root = tmp_path / "collected"
+    out_root.mkdir()
+    merged = router_campaign.collect(out_root, metadata, config_path)
+    merged_cm = json.loads((merged / "campaign_manifest.json").read_text(encoding="utf-8"))
+    assert merged_cm["source_sha256"] == worker_source_sha
+    assert merged_cm["expected_run_ids"] == [run_id]

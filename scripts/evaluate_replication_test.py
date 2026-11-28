@@ -31,7 +31,7 @@ from scripts.run_experiments import (
     _foreground_reconstruction_mse,
     _instantiate_datamodule,
 )
-from utils.replication_artifacts import restore_dataset_location, sha256_file
+from utils.replication_artifacts import restore_dataset_location, sha256_bytes, sha256_file
 
 
 FINAL_TEST_FIELDS = [
@@ -69,14 +69,15 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
         )
 
     recorded_cfg_sha = manifest.get("config_sha256")
-    actual_cfg_sha = sha256_file(config_path)
+    raw_cfg_bytes = config_path.read_bytes()
+    actual_cfg_sha = sha256_bytes(raw_cfg_bytes)
     if not recorded_cfg_sha or recorded_cfg_sha != actual_cfg_sha:
         raise ValueError(
             f"Resolved config SHA-256 mismatch for {run_dir.name}: "
             f"manifest={recorded_cfg_sha!r} vs disk={actual_cfg_sha!r}"
         )
 
-    cfg = OmegaConf.load(config_path)
+    cfg = OmegaConf.create(raw_cfg_bytes.decode("utf-8"))
     restore_dataset_location(cfg.data)
     payload = torch.load(final_ckpt, map_location="cpu", weights_only=True)
 
@@ -209,11 +210,21 @@ def evaluate_campaign_test(
     if not campaign_manifest_path.is_file():
         raise FileNotFoundError(f"Missing campaign_manifest.json in {campaign_dir}")
     campaign_manifest = json.loads(campaign_manifest_path.read_text(encoding="utf-8"))
+    if bool(campaign_manifest.get("partial_seed_subset", False)):
+        raise ValueError(
+            f"Campaign {campaign_dir.name} is a partial seed subset and cannot be used for sealed test evaluation."
+        )
     counts = campaign_manifest.get("counts") or {}
     expected_total = int(counts.get("total", 0))
     completed_count = int(counts.get("completed", 0))
     failed_count = int(counts.get("failed", 0))
-    if expected_total <= 0 or completed_count != expected_total or failed_count > 0:
+    pending_count = int(counts.get("pending", 0))
+    if (
+        pending_count > 0
+        or expected_total <= 0
+        or completed_count != expected_total
+        or failed_count > 0
+    ):
         raise ValueError(
             f"Campaign {campaign_dir.name} is incomplete or has failed runs: counts={counts}"
         )
@@ -223,6 +234,53 @@ def evaluate_campaign_test(
         raise ValueError(
             f"Campaign {campaign_dir.name} run list length {len(manifest_runs)} != expected total {expected_total}"
         )
+
+    actual_ids = [str(rm_entry.get("run_id") or "").strip() for rm_entry in manifest_runs]
+    if any(not rid for rid in actual_ids) or len(set(actual_ids)) != len(actual_ids):
+        raise ValueError(
+            f"Campaign {campaign_dir.name} contains blank or duplicate run_id entries: {actual_ids}"
+        )
+
+    expected_ids = campaign_manifest.get("expected_run_ids")
+    if expected_ids is not None:
+        expected_list = [str(rid) for rid in expected_ids]
+        if (
+            len(expected_list) != expected_total
+            or len(actual_ids) != len(expected_list)
+            or set(actual_ids) != set(expected_list)
+        ):
+            raise ValueError(
+                f"Campaign {campaign_dir.name} is incomplete: actual run_ids {sorted(actual_ids)} "
+                f"do not match expected_run_ids {sorted(expected_list)}"
+            )
+
+    cfg_rel = campaign_manifest.get("config_path")
+    if cfg_rel:
+        cfg_ref = Path(str(cfg_rel))
+        cfg_file = cfg_ref if cfg_ref.is_absolute() else (campaign_dir / cfg_ref)
+        if cfg_file.is_file():
+            rec_camp_sha = campaign_manifest.get("config_sha256")
+            if rec_camp_sha and sha256_file(cfg_file) != rec_camp_sha:
+                raise ValueError(
+                    f"Campaign config SHA-256 mismatch for {cfg_file}: manifest={rec_camp_sha!r}"
+                )
+            spec = OmegaConf.to_container(OmegaConf.load(cfg_file), resolve=True)
+            if isinstance(spec, dict) and isinstance(spec.get("runs"), list) and spec["runs"]:
+                reps = max(int(spec.get("repetitions", 1)), 1)
+                seed_cfg = spec.get("seed", {}) or {}
+                strategy = str(seed_cfg.get("strategy", "sequential")).lower()
+                if strategy != "random":
+                    base_seed = int(seed_cfg.get("base", 42))
+                    frozen_seeds = [base_seed + i for i in range(reps)]
+                    frozen_conds = [str(r.get("name", "run")) for r in spec["runs"]]
+                    frozen_expected = [
+                        f"{cond}_seed_{seed}" for seed in frozen_seeds for cond in frozen_conds
+                    ]
+                    if len(actual_ids) != len(frozen_expected) or set(actual_ids) != set(frozen_expected):
+                        raise ValueError(
+                            f"Campaign {campaign_dir.name} is incomplete against frozen config "
+                            f"{cfg_file.name}: actual run_ids {sorted(actual_ids)} vs expected {sorted(frozen_expected)}"
+                        )
 
     all_rows: list[dict[str, Any]] = []
     for rm_entry in manifest_runs:

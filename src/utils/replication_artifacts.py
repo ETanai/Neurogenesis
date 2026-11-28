@@ -206,6 +206,16 @@ def _current_process_rss_bytes() -> int | None:
     return None
 
 
+def uses_cuda_device(device_spec: Any) -> bool:
+    """Return True only when CUDA is available and the configured device targets CUDA."""
+    if not torch.cuda.is_available():
+        return False
+    req = str(device_spec or "auto").strip().lower()
+    if req in {"", "auto"}:
+        return True
+    return req.startswith("cuda")
+
+
 def reset_cuda_peak_memory() -> None:
     """Flush idle cache and reset CUDA peak memory counters before a condition run."""
     if not torch.cuda.is_available():
@@ -983,13 +993,13 @@ def write_run_artifacts(
     _write_csv(run_dir / "qualitative_manifest.csv", qual_rows, QUALITATIVE_MANIFEST_FIELDS)
 
     training_stats = dict((result or {}).get("training_stats") or {})
-    cuda_avail = torch.cuda.is_available()
+    cuda_used = uses_cuda_device(cfg.training.get("device", "auto"))
     dev_req = str(cfg.training.get("device", "auto") or "auto").strip().lower()
-    if cuda_avail and dev_req.startswith("cuda"):
+    if cuda_used and dev_req.startswith("cuda"):
         cuda_dev = torch.device(dev_req)
         peak_cuda_allocated = int(torch.cuda.max_memory_allocated(cuda_dev))
         peak_cuda_reserved = int(torch.cuda.max_memory_reserved(cuda_dev))
-    elif cuda_avail:
+    elif cuda_used:
         peak_cuda_allocated = int(torch.cuda.max_memory_allocated())
         peak_cuda_reserved = int(torch.cuda.max_memory_reserved())
     else:
@@ -1110,15 +1120,33 @@ def update_campaign_manifest(
     config_path: Path,
     run_manifests: Sequence[Mapping[str, Any]],
     source_git: Mapping[str, Any] | None = None,
+    expected_run_ids: Sequence[str] | None = None,
+    partial_seed_subset: bool = False,
 ) -> dict[str, Any]:
     campaign_dir.mkdir(parents=True, exist_ok=True)
-    counts = {"completed": 0, "failed": 0, "total": len(run_manifests)}
+    completed = 0
+    failed = 0
     for rm in run_manifests:
         st = str(rm.get("status", ""))
-        if st in counts:
-            counts[st] += 1
+        if st == "completed":
+            completed += 1
+        elif st == "failed":
+            failed += 1
+    expected_list = [str(r) for r in expected_run_ids] if expected_run_ids is not None else None
+    if expected_list is not None:
+        pending = max(0, len(expected_list) - completed - failed)
+        counts: dict[str, int] = {
+            "completed": completed,
+            "failed": failed,
+            "pending": pending,
+            "total": len(expected_list),
+        }
+    else:
+        counts = {"completed": completed, "failed": failed, "total": len(run_manifests)}
+
     git_payload = dict(git_info() if source_git is None else source_git)
-    git_payload.setdefault("source_sha256", training_source_sha256())
+    if not git_payload.get("source_sha256"):
+        git_payload["source_sha256"] = training_source_sha256()
     payload = {
         "schema_version": 1,
         "campaign_id": campaign_id,
@@ -1127,6 +1155,14 @@ def update_campaign_manifest(
         "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
         **git_payload,
         "counts": counts,
+        **(
+            {
+                "expected_run_ids": expected_list,
+                "partial_seed_subset": bool(partial_seed_subset),
+            }
+            if expected_list is not None
+            else {}
+        ),
         "runs": [
             {
                 "run_id": rm.get("run_id"),

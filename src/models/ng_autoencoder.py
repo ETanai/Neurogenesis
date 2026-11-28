@@ -33,6 +33,53 @@ EpochSummary = Dict[str, Union[int, float, str]]
 ReplaySampler = Callable[[int], Optional[Tensor]]
 
 
+class _SplitDecoderAdamW(AdamW):
+    """AdamW optimizing detached decoder slices while syncing gradients and weights."""
+
+    def __init__(self, params, *, slice_bindings, **kwargs) -> None:
+        super().__init__(params, **kwargs)
+        self._slice_bindings = slice_bindings
+
+    def _sync_grads_to_shadows(self) -> None:
+        for weight, w_c0, w_c1, w_new, old_parts in self._slice_bindings:
+            grad = weight.grad
+            if w_new is not None:
+                w_new.grad = None if grad is None else grad[:, w_c0:w_c1].detach().clone()
+            for s0, s1, w_old in old_parts:
+                w_old.grad = None if grad is None else grad[:, s0:s1].detach().clone()
+
+    def _copy_shadows_to_weights(self) -> None:
+        with torch.no_grad():
+            for weight, w_c0, w_c1, w_new, old_parts in self._slice_bindings:
+                if w_new is not None:
+                    weight[:, w_c0:w_c1].copy_(w_new.detach())
+                for s0, s1, w_old in old_parts:
+                    weight[:, s0:s1].copy_(w_old.detach())
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        super().zero_grad(set_to_none=set_to_none)
+        for weight, *_ in self._slice_bindings:
+            if weight.grad is not None:
+                if set_to_none:
+                    weight.grad = None
+                else:
+                    weight.grad.zero_()
+
+    def step(self, closure=None):
+        if closure is not None:
+            def _wrapped_closure():
+                loss = closure()
+                self._sync_grads_to_shadows()
+                return loss
+
+            result = super().step(_wrapped_closure)
+        else:
+            self._sync_grads_to_shadows()
+            result = super().step()
+        self._copy_shadows_to_weights()
+        return result
+
+
 class EarlyStopper:
     def __init__(
         self,
@@ -438,56 +485,11 @@ class NGAutoEncoder(nn.Module):
             if old_dec_all:
                 param_groups.append({"params": old_dec_all, "lr": small_lr})
 
-        opt = AdamW(
+        return _SplitDecoderAdamW(
             param_groups,
+            slice_bindings=slice_bindings,
             weight_decay=float(getattr(self, "neurogenesis_weight_decay", 0.0)),
         )
-
-        def _sync_grads_to_shadows() -> None:
-            for weight, w_c0, w_c1, w_new, old_parts in slice_bindings:
-                grad = weight.grad
-                if w_new is not None:
-                    w_new.grad = None if grad is None else grad[:, w_c0:w_c1].detach().clone()
-                for s0, s1, w_old in old_parts:
-                    w_old.grad = None if grad is None else grad[:, s0:s1].detach().clone()
-
-        def _copy_shadows_to_weights() -> None:
-            with torch.no_grad():
-                for weight, w_c0, w_c1, w_new, old_parts in slice_bindings:
-                    if w_new is not None:
-                        weight[:, w_c0:w_c1].copy_(w_new.detach())
-                    for s0, s1, w_old in old_parts:
-                        weight[:, s0:s1].copy_(w_old.detach())
-
-        orig_zero_grad = opt.zero_grad
-        orig_step = opt.step
-
-        def _zero_grad(set_to_none: bool = True) -> None:
-            orig_zero_grad(set_to_none=set_to_none)
-            for weight, *_ in slice_bindings:
-                if weight.grad is not None:
-                    if set_to_none:
-                        weight.grad = None
-                    else:
-                        weight.grad.zero_()
-
-        def _step(closure=None):
-            if closure is not None:
-                def _wrapped_closure():
-                    loss = closure()
-                    _sync_grads_to_shadows()
-                    return loss
-
-                result = orig_step(_wrapped_closure)
-            else:
-                _sync_grads_to_shadows()
-                result = orig_step()
-            _copy_shadows_to_weights()
-            return result
-
-        opt.zero_grad = _zero_grad  # type: ignore[method-assign]
-        opt.step = _step  # type: ignore[method-assign]
-        return opt
 
     def _optim_stability(
         self, level: int, lr: float, *, apply_lr_ratio: bool = True

@@ -33,6 +33,8 @@ from scripts.plot_paper_results import plot_figure4_panels, plot_from_config
 from scripts.run_experiments import (
     _apply_control_model_overrides,
     _apply_experiment_model_overrides,
+    _instantiate_datamodule,
+    _read_incremental_checkpoint,
     _resolve_regime,
     run,
 )
@@ -43,6 +45,7 @@ from utils.replication_artifacts import (
     sha256_file,
     training_source_sha256,
     update_campaign_manifest,
+    uses_cuda_device,
     write_run_artifacts,
 )
 
@@ -461,6 +464,14 @@ def run_from_config(
 
     run_manifests: list[dict[str, Any]] = []
     process_run_index = 0
+    active_seeds = [selected_seed] if selected_seed is not None else list(seeds)
+    expected_run_ids = [
+        f"{str(run_spec.get('name', 'run'))}_seed_{seed_val}"
+        for seed_val in active_seeds
+        for run_spec in runs
+    ]
+    partial_seed_subset = selected_seed is not None
+    live_splits_cache: dict[tuple[Any, ...], Any] = {}
 
     for rep_idx in range(repetitions):
         seed_value = seeds[rep_idx]
@@ -518,6 +529,14 @@ def run_from_config(
                     cfg.training.checkpoint_dir = str((run_dir / "checkpoints").resolve())
             _apply_experiment_model_overrides(cfg)
             _apply_control_model_overrides(cfg)
+            inc_ckpt = cfg.training.get("incremental_checkpoint", None)
+            if inc_ckpt and Path(str(inc_ckpt)).is_file():
+                _, resume_payload = _read_incremental_checkpoint(inc_ckpt, cfg)
+                if isinstance(resume_payload, Mapping) and resume_payload.get("hidden_sizes"):
+                    with open_dict(cfg):
+                        cfg.model.hidden_sizes = [
+                            int(size) for size in resume_payload.get("hidden_sizes", [])
+                        ]
 
             if resume and run_manifest_file.is_file():
                 cached_rm = OmegaConf.to_container(OmegaConf.load(run_manifest_file), resolve=True)
@@ -569,6 +588,28 @@ def run_from_config(
                         raise ValueError(
                             f"Cannot resume {run_id}: cached final.pt missing or SHA-256 mismatch."
                         )
+                    rec_splits = (cached_rm.get("dataset_manifest") or {}).get("split_sha256")
+                    if rec_splits:
+                        data_key = (
+                            str(cfg.data.get("name", "")),
+                            str(cfg.data.get("data_dir", "")),
+                            cfg.data.get("validation_fraction"),
+                            cfg.data.get("split_seed"),
+                            bool(cfg.data.get("test_during_training", True)),
+                        )
+                        if data_key not in live_splits_cache:
+                            dm = _instantiate_datamodule(cfg.data, cfg.model)
+                            live_splits_cache[data_key] = (
+                                dm.dataset_manifest().get("split_sha256")
+                                if hasattr(dm, "dataset_manifest")
+                                else None
+                            )
+                        live_splits = live_splits_cache[data_key]
+                        if live_splits != rec_splits:
+                            raise ValueError(
+                                f"Cannot resume {run_id}: live dataset split_sha256 {live_splits} "
+                                f"does not match cached {rec_splits}."
+                            )
                     completed_sizes[run_name] = [int(w) for w in cached_rm.get("final_widths", [])]
                     completed_manifests[run_name] = cached_rm
                     run_manifests.append(cached_rm)
@@ -607,6 +648,7 @@ def run_from_config(
             err_buf = io.StringIO()
             cond_index = process_run_index
             process_run_index += 1
+            cuda_used = uses_cuda_device(cfg.training.get("device", "auto"))
             rss_start: int | None = None
             t0 = time.perf_counter()
             result = None
@@ -624,7 +666,8 @@ def run_from_config(
                     )
 
                 gc.collect()
-                reset_cuda_peak_memory()
+                if cuda_used:
+                    reset_cuda_peak_memory()
                 rss_start = _current_process_rss_bytes()
                 t0 = time.perf_counter()
                 with _capture_stdio() as (out_buf, err_buf):
@@ -667,6 +710,8 @@ def run_from_config(
                     config_path=config_path,
                     run_manifests=run_manifests,
                     source_git=current_git,
+                    expected_run_ids=expected_run_ids,
+                    partial_seed_subset=partial_seed_subset,
                 )
                 completed_sizes[run_name] = [int(size) for size in result["model"].hidden_sizes]
                 completed_manifests[run_name] = rm
@@ -702,12 +747,14 @@ def run_from_config(
                     config_path=config_path,
                     run_manifests=run_manifests,
                     source_git=current_git,
+                    expected_run_ids=expected_run_ids,
+                    partial_seed_subset=partial_seed_subset,
                 )
                 raise
             finally:
                 result = None
                 gc.collect()
-                if torch.cuda.is_available():
+                if cuda_used:
                     torch.cuda.empty_cache()
             if on_run_completed is not None:
                 on_run_completed(run_dir, rm)

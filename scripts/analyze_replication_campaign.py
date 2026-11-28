@@ -90,6 +90,17 @@ def _paired_estimate(rows: list[dict], claim: dict) -> dict:
     }
 
 
+def _parse_csv_bool(value: str | None, *, field: str, run_id: str) -> bool:
+    text = str("" if value is None else value).strip().lower()
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    raise ValueError(
+        f"Invalid or missing boolean for {field!r} in growth_trajectory.csv for {run_id}: {value!r}"
+    )
+
+
 def _organic_growth_summary(
     campaign: Path,
     manifest: dict,
@@ -127,6 +138,10 @@ def _organic_growth_summary(
                 int(c) for c in record.get("class_order", []) if int(c) not in base_set
             ]
         n_depths = len(record.get("final_widths", []))
+        if inc_classes and n_depths <= 0:
+            raise ValueError(
+                f"Missing final_widths in run_manifest.json for completed treatment run {run_id}"
+            )
         expected_keys = {(run_id, cls, depth) for cls in inc_classes for depth in range(n_depths)}
         if not expected_keys:
             continue
@@ -140,10 +155,10 @@ def _organic_growth_summary(
 
         run_groups: dict[tuple[str, int, int], list[dict[str, str]]] = {}
         for row in rows:
-            row_run_id = str(row.get("run_id") or run_id)
+            row_run_id = str(row.get("run_id") or "").strip()
             if row_run_id != run_id:
                 raise ValueError(
-                    f"Mismatched run_id {row_run_id!r} inside {growth_file} (expected {run_id!r})"
+                    f"Mismatched or blank run_id {row_run_id!r} inside {growth_file} (expected {run_id!r})"
                 )
             key = (run_id, int(row["class_id"]), int(row["depth"]))
             run_groups.setdefault(key, []).append(row)
@@ -182,11 +197,26 @@ def _organic_growth_summary(
             run_ids.add(run_id)
             ordered = sorted(loop_rows, key=lambda r: int(r["round"]))
             first, last = ordered[0], ordered[-1]
-            initial_outliers = int(first["initial_outliers"])
-            allowed_outliers = int(last["allowed_outliers"] or first["allowed_outliers"])
+            initial_outliers = int(str(first.get("initial_outliers", "")).strip())
+            allowed_str = str(
+                last.get("allowed_outliers") or first.get("allowed_outliers") or ""
+            ).strip()
+            if not allowed_str:
+                raise ValueError(
+                    f"Missing allowed_outliers in growth_trajectory.csv for {run_id}"
+                )
+            allowed_outliers = int(allowed_str)
             nodes_accepted = sum(int(r["nodes_accepted"]) for r in ordered)
-            unresolved = str(last.get("unresolved_outliers", "")).strip().lower() == "true"
-            budget_exhausted = str(last.get("budget_exhausted", "")).strip().lower() == "true"
+            unresolved = _parse_csv_bool(
+                last.get("unresolved_outliers"),
+                field="unresolved_outliers",
+                run_id=run_id,
+            )
+            budget_exhausted = _parse_csv_bool(
+                last.get("budget_exhausted"),
+                field="budget_exhausted",
+                run_id=run_id,
+            )
             had_demand = (initial_outliers > allowed_outliers) or (nodes_accepted > 0)
             if not had_demand:
                 outcome = "no_demand"
