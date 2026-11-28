@@ -431,5 +431,86 @@ def test_get_recon_errors_simple(dummy_loader):
     assert torch.allclose(errs, torch.tensor([0.2, 0.2, 0.2, 0.2]))
 
 
+def test_paper_next_layer_optimizer_accumulates_multiple_rounds_and_guards_weight_decay():
+    torch.manual_seed(11)
+    ae = NGAutoEncoder(
+        input_dim=4,
+        hidden_sizes=[3, 2],
+        activation="identity",
+        activation_latent="identity",
+        activation_last="identity",
+    )
+    ae.next_layer_optimization = "paper_columns"
+    ae.neurogenesis_weight_decay = 0.1
+    ae.add_new_nodes(0, 1)
+    ae.add_new_nodes(0, 1)
+
+    enc_next = ae._encoder_layer(1)
+    dec_next = ae._decoder_layer(1)
+    assert enc_next.last_new_input_slice() == slice(3, 5)
+
+    before_enc = enc_next.weight_mature.detach().clone()
+    before_bias = enc_next.bias_mature.detach().clone()
+    before_dec_mature = dec_next.weight_mature.detach().clone()
+    before_dec_plastic = dec_next.weight_plastic.detach().clone()
+
+    loader = DataLoader(TensorDataset(torch.randn(8, 4)), batch_size=4)
+    ae.plasticity_phase(
+        loader,
+        level=1,
+        epochs=2,
+        lr=1e-2,
+        forward_fn=lambda x: ae.forward_partial(x, 1),
+        train_mature_encoder=True,
+    )
+
+    assert torch.equal(enc_next.weight_mature[:, :3], before_enc[:, :3])
+    assert not torch.allclose(enc_next.weight_mature[:, 3], before_enc[:, 3])
+    assert not torch.allclose(enc_next.weight_mature[:, 4], before_enc[:, 4])
+    assert torch.equal(enc_next.bias_mature, before_bias)
+    assert torch.equal(dec_next.weight_mature, before_dec_mature)
+    assert not torch.allclose(dec_next.weight_plastic, before_dec_plastic)
+
+    ae._plastic_to_mature()
+    assert enc_next.last_new_input_slice() is None
+
+
+def test_plasticity_new_decoder_lr_mode_full_lr_splits_decoder_columns():
+    torch.manual_seed(19)
+    ae = NGAutoEncoder(
+        input_dim=6,
+        hidden_sizes=[4],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    ae.plasticity_decoder_lr_ratio = 0.01
+    ae.plasticity_new_decoder_lr_mode = "full_lr"
+    ae.add_new_nodes(0, 2)
+
+    opt = ae._optim_plasticity(level=0, lr=1e-2)
+    assert sorted({group["lr"] for group in opt.param_groups}) == [1e-4, 1e-2]
+
+    enc = ae._encoder_layer(0)
+    dec = ae._decoder_layer(0)
+    before_enc_m = enc.weight_mature.detach().clone()
+    before_enc_p = enc.weight_plastic.detach().clone()
+    before_dec_old = dec.weight_mature[:, :4].detach().clone()
+    before_dec_new = dec.weight_mature[:, 4:].detach().clone()
+
+    loader = DataLoader(TensorDataset(torch.rand(12, 6)), batch_size=4)
+    ae.plasticity_phase(loader, level=0, epochs=2, lr=1e-2)
+
+    assert torch.equal(enc.weight_mature, before_enc_m)
+    assert not torch.allclose(enc.weight_plastic, before_enc_p)
+    old_delta = (dec.weight_mature[:, :4] - before_dec_old).abs().max().item()
+    new_delta = (dec.weight_mature[:, 4:] - before_dec_new).abs().max().item()
+    assert old_delta > 0.0
+    assert new_delta > old_delta * 10.0
+
+    explicit_stab = ae._optim_stability(level=0, lr=1e-4, apply_lr_ratio=False)
+    assert {group["lr"] for group in explicit_stab.param_groups} == {1e-4}
+
+
 if __name__ == "__main__":
     pytest.main()

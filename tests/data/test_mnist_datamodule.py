@@ -55,3 +55,25 @@ def test_dataloader_batches(loader_fn):
     # Check batch shapes
     assert imgs.shape == (4, 1, 28, 28)
     assert labels.shape == (4,)
+
+
+def test_list_sampler_shuffles_per_epoch_and_class_loader_resets():
+    from data.mnist_datamodule import _ListSampler
+
+    torch.manual_seed(12)
+    sampler = _ListSampler(list(range(20)), shuffle=True)
+    epoch1 = list(sampler)
+    epoch2 = list(sampler)
+    assert set(epoch1) == set(range(20))
+    assert set(epoch2) == set(range(20))
+    assert epoch1 != epoch2
+
+    sampler.set([0, 1, 2], shuffle=False)
+    assert list(sampler) == [0, 1, 2]
+    assert list(sampler) == [0, 1, 2]
+
+    dm = MNISTDataModule(batch_size=4, num_workers=0, data_dir=".")
+    dm.setup()
+    dm.train_sampler.shuffle = True
+    dm.get_class_dataloader(0)
+    assert dm.train_sampler.shuffle is False

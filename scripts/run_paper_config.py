@@ -29,6 +29,7 @@ from models.ng_autoencoder import NGAutoEncoder
 from scripts.plot_paper_results import plot_figure4_panels, plot_from_config
 from scripts.run_experiments import _resolve_regime, run
 from utils.replication_artifacts import (
+    git_info,
     sha256_file,
     update_campaign_manifest,
     write_run_artifacts,
@@ -376,6 +377,8 @@ def run_from_config(
 
     evidence_tier = str(data.get("evidence_tier", "smoke" if "smoke" in config_path.stem.lower() else "confirmatory"))
     allow_unresolved_record = bool(data.get("allow_unresolved_record", evidence_tier == "smoke"))
+    current_git = dict(source_git) if source_git is not None else git_info(REPO_ROOT)
+    current_commit = str(current_git.get("git_commit", "unknown") or "unknown")
 
     claims_rel = data.get("claims_file")
     claims_src = (REPO_ROOT / str(claims_rel)).resolve() if claims_rel else None
@@ -391,6 +394,17 @@ def run_from_config(
                 raise ValueError(
                     f"Cannot resume campaign in {summary_root}: config hash changed "
                     f"({old_hash} != {cur_hash})."
+                )
+            old_commit = str(existing_campaign.get("git_commit", "") or "")
+            if (
+                old_commit
+                and current_commit != "unknown"
+                and old_commit != "unknown"
+                and old_commit != current_commit
+            ):
+                raise ValueError(
+                    f"Cannot resume campaign in {summary_root}: git commit changed "
+                    f"({old_commit} != {current_commit})."
                 )
             if claims_src and claims_src.is_file() and archived_claims.is_file():
                 if sha256_file(claims_src) != sha256_file(archived_claims):
@@ -420,6 +434,27 @@ def run_from_config(
             if resume and run_manifest_file.is_file():
                 cached_rm = OmegaConf.to_container(OmegaConf.load(run_manifest_file), resolve=True)
                 if isinstance(cached_rm, dict) and cached_rm.get("status") == "completed":
+                    cached_commit = str(cached_rm.get("git_commit", "") or "")
+                    if (
+                        cached_commit
+                        and current_commit != "unknown"
+                        and cached_commit != "unknown"
+                        and cached_commit != current_commit
+                    ):
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached git_commit {cached_commit} "
+                            f"does not match current commit {current_commit}."
+                        )
+                    resolved_cfg_file = run_dir / "resolved_config.yaml"
+                    rec_cfg_sha = cached_rm.get("config_sha256")
+                    if (
+                        not resolved_cfg_file.is_file()
+                        or not rec_cfg_sha
+                        or sha256_file(resolved_cfg_file) != rec_cfg_sha
+                    ):
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached resolved_config.yaml missing or SHA-256 mismatch."
+                        )
                     final_ckpt = run_dir / "checkpoints" / "final.pt"
                     rec_ckpt_sha = ((cached_rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
                     if not final_ckpt.is_file() or not rec_ckpt_sha or sha256_file(final_ckpt) != rec_ckpt_sha:

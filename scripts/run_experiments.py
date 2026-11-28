@@ -351,13 +351,16 @@ def _train_loader_for_classes(
         except Exception:
             loader = None
 
-    # If sampler is mutable, reshuffle indices when requested.
+    # If sampler is mutable, delegate per-epoch shuffling when supported, else one-shot fallback.
     if loader is not None and hasattr(loader, "sampler") and hasattr(loader.sampler, "set"):
         idxs = list(getattr(loader.sampler, "idxs", []))
-        if shuffle and len(idxs) > 1:
-            perm = torch.randperm(len(idxs)).tolist()
-            idxs = [idxs[i] for i in perm]
         try:
+            if "shuffle" in inspect.signature(loader.sampler.set).parameters:
+                loader.sampler.set(idxs, shuffle=bool(shuffle))
+                return loader
+            if shuffle and len(idxs) > 1:
+                perm = torch.randperm(len(idxs)).tolist()
+                idxs = [idxs[i] for i in perm]
             loader.sampler.set(idxs)
             return loader
         except Exception:
@@ -710,15 +713,20 @@ def _log_intrinsic_replay_examples(
             "class_samples": {},
         }
 
-    for cls in classes:
-        try:
-            imgs = replay.sample_image_tensors(cls, samples_per_class, view_shape=view_shape)
-        except Exception:
-            continue
-        imgs = imgs.detach().cpu()
-        collected.append((int(cls), imgs))
-        if timeline_entry is not None:
-            timeline_entry["class_samples"][int(cls)] = imgs.clone()
+    use_diag_counter = "counter" in inspect.signature(replay.sample_image_tensors).parameters
+    with _preserve_all_rng():
+        for cls in classes:
+            try:
+                kwargs = {"counter": "diagnostic"} if use_diag_counter else {}
+                imgs = replay.sample_image_tensors(
+                    cls, samples_per_class, view_shape=view_shape, **kwargs
+                )
+            except Exception:
+                continue
+            imgs = imgs.detach().cpu()
+            collected.append((int(cls), imgs))
+            if timeline_entry is not None:
+                timeline_entry["class_samples"][int(cls)] = imgs.clone()
 
     if not collected:
         return
@@ -917,76 +925,77 @@ def _log_ir_quality_diagnostics(
     figure_rows: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     input_dim = int(cfg.model.input_dim)
 
-    for cls in classes:
-        try:
-            subset = _get_class_dataset(dm, cls, split="val")
-            loader = _dataloader(
-                subset,
-                batch_size=nn_samples_per_class,
-                num_workers=0,
-                shuffle=False,
-            )
-            batch = next(iter(loader))
-        except Exception:
-            continue
-        clean_nn = batch[0][:nn_samples_per_class].to(device)
-        clean = clean_nn[:samples_per_class]
-        clean_flat = clean.view(clean.size(0), input_dim)
-        clean_nn_flat = clean_nn.view(clean_nn.size(0), input_dim)
-        try:
-            latents = replay.sample_latent(cls, samples_per_class)
-            generated_flat = replay.decoder(latents)
-        except Exception:
-            continue
-        generated_flat = generated_flat.detach()
-        with torch.no_grad():
-            clean_recon = model(clean_flat)
-            if isinstance(clean_recon, dict):
-                clean_recon = clean_recon.get("recon")
-            clean_recon = clean_recon.detach()
-            generated_reencoded = model.encoder(generated_flat)
-            clean_top = model.encoder(clean_nn_flat)
-            roundtrip = torch.linalg.norm(generated_reencoded - latents, dim=1).detach().cpu()
-            top_nn = _nearest_distance_summary(generated_reencoded, clean_top)
-            pixel_nn = _nearest_distance_summary(generated_flat, clean_nn_flat)
+    with _preserve_all_rng():
+        for cls in classes:
+            try:
+                subset = _get_class_dataset(dm, cls, split="val")
+                loader = _dataloader(
+                    subset,
+                    batch_size=nn_samples_per_class,
+                    num_workers=0,
+                    shuffle=False,
+                )
+                batch = next(iter(loader))
+            except Exception:
+                continue
+            clean_nn = batch[0][:nn_samples_per_class].to(device)
+            clean = clean_nn[:samples_per_class]
+            clean_flat = clean.view(clean.size(0), input_dim)
+            clean_nn_flat = clean_nn.view(clean_nn.size(0), input_dim)
+            try:
+                latents = replay.sample_latent(cls, samples_per_class)
+                generated_flat = replay.decoder(latents)
+            except Exception:
+                continue
+            generated_flat = generated_flat.detach()
+            with torch.no_grad():
+                clean_recon = model(clean_flat)
+                if isinstance(clean_recon, dict):
+                    clean_recon = clean_recon.get("recon")
+                clean_recon = clean_recon.detach()
+                generated_reencoded = model.encoder(generated_flat)
+                clean_top = model.encoder(clean_nn_flat)
+                roundtrip = torch.linalg.norm(generated_reencoded - latents, dim=1).detach().cpu()
+                top_nn = _nearest_distance_summary(generated_reencoded, clean_top)
+                pixel_nn = _nearest_distance_summary(generated_flat, clean_nn_flat)
 
-        payload["classes"][str(cls)] = {
-            "clean_pixel_stats": _tensor_stats(clean_flat),
-            "clean_recon_pixel_stats": _tensor_stats(clean_recon),
-            "generated_pixel_stats": _tensor_stats(generated_flat),
-            "clean_feature_stats": _feature_stats_by_level(model, clean_flat),
-            "generated_feature_stats": _feature_stats_by_level(model, generated_flat),
-            "clean_recon_error": _recon_error_summary(
-                model, clean_flat, levels=len(model.hidden_sizes)
-            ),
-            "generated_recon_error": _recon_error_summary(
-                model, generated_flat, levels=len(model.hidden_sizes)
-            ),
-            "latent": _latent_diagnostics(replay, cls, latents),
-            "filter_acceptance": _filter_acceptance_diagnostics(
-                replay,
-                cls,
-                n_candidates=max(samples_per_class, 256),
-            ),
-            "roundtrip": {
-                "mean": float(roundtrip.mean().item()),
-                "std": float(roundtrip.std(unbiased=False).item()),
-                "min": float(roundtrip.min().item()),
-                "max": float(roundtrip.max().item()),
-            },
-            "nearest_neighbor": {
-                "pixel": pixel_nn,
-                "top_latent": top_nn,
-            },
-        }
-        figure_rows.append(
-            (
-                cls,
-                clean[:plot_per_class].detach().cpu(),
-                clean_recon[:plot_per_class].view(-1, *view_shape).detach().cpu(),
-                generated_flat[:plot_per_class].view(-1, *view_shape).detach().cpu(),
+            payload["classes"][str(cls)] = {
+                "clean_pixel_stats": _tensor_stats(clean_flat),
+                "clean_recon_pixel_stats": _tensor_stats(clean_recon),
+                "generated_pixel_stats": _tensor_stats(generated_flat),
+                "clean_feature_stats": _feature_stats_by_level(model, clean_flat),
+                "generated_feature_stats": _feature_stats_by_level(model, generated_flat),
+                "clean_recon_error": _recon_error_summary(
+                    model, clean_flat, levels=len(model.hidden_sizes)
+                ),
+                "generated_recon_error": _recon_error_summary(
+                    model, generated_flat, levels=len(model.hidden_sizes)
+                ),
+                "latent": _latent_diagnostics(replay, cls, latents),
+                "filter_acceptance": _filter_acceptance_diagnostics(
+                    replay,
+                    cls,
+                    n_candidates=max(samples_per_class, 256),
+                ),
+                "roundtrip": {
+                    "mean": float(roundtrip.mean().item()),
+                    "std": float(roundtrip.std(unbiased=False).item()),
+                    "min": float(roundtrip.min().item()),
+                    "max": float(roundtrip.max().item()),
+                },
+                "nearest_neighbor": {
+                    "pixel": pixel_nn,
+                    "top_latent": top_nn,
+                },
+            }
+            figure_rows.append(
+                (
+                    cls,
+                    clean[:plot_per_class].detach().cpu(),
+                    clean_recon[:plot_per_class].view(-1, *view_shape).detach().cpu(),
+                    generated_flat[:plot_per_class].view(-1, *view_shape).detach().cpu(),
+                )
             )
-        )
 
     if not payload["classes"]:
         return
@@ -1283,6 +1292,34 @@ def _log_reconstruction_artifacts(
 ) -> None:
     if isinstance(logger, _NullLogger) or plot_recon_grid_mlflow is None:
         return
+    with _preserve_all_rng():
+        _log_reconstruction_artifacts_inner(
+            model,
+            dm,
+            classes,
+            learned_count,
+            device,
+            logger,
+            step,
+            timeline_records=timeline_records,
+            stage_label=stage_label,
+            timeline_max_samples=timeline_max_samples,
+        )
+
+
+def _log_reconstruction_artifacts_inner(
+    model,
+    dm,
+    classes: Sequence[int],
+    learned_count: int,
+    device: torch.device,
+    logger,
+    step: int,
+    *,
+    timeline_records: list[dict] | None = None,
+    stage_label: str | None = None,
+    timeline_max_samples: int | None = None,
+) -> None:
     sample = _make_fixed_visual_batch(dm, classes, device)
     if sample is None:
         sample = _maybe_make_visual_batch(dm, classes, device)
@@ -1548,10 +1585,13 @@ def _refresh_thresholds_for_learned_classes(
             raise ValueError("threshold.refresh_samples_per_class must be positive")
         samples: list[torch.Tensor] = []
         labels: list[torch.Tensor] = []
-        for cls in learned:
-            generated = replay.sample_images(int(cls), n_per_class).detach().cpu()
-            samples.append(generated)
-            labels.append(torch.full((n_per_class,), int(cls), dtype=torch.long))
+        use_diag_counter = "counter" in inspect.signature(replay.sample_images).parameters
+        with _preserve_all_rng():
+            for cls in learned:
+                kwargs = {"counter": "diagnostic"} if use_diag_counter else {}
+                generated = replay.sample_images(int(cls), n_per_class, **kwargs).detach().cpu()
+                samples.append(generated)
+                labels.append(torch.full((n_per_class,), int(cls), dtype=torch.long))
         threshold_subset = TensorDataset(torch.cat(samples), torch.cat(labels))
         threshold_loader = _dataloader(
             threshold_subset,
@@ -2833,11 +2873,24 @@ def run(cfg: DictConfig) -> None:
             plasticity_decoder_lr_ratio=cfg.neurogenesis.get(
                 "plasticity_decoder_lr_ratio", 0.01
             ),
+            plasticity_new_decoder_lr_mode=cfg.neurogenesis.get(
+                "plasticity_new_decoder_lr_mode", "decoder_ratio"
+            ),
+            new_decoder_column_init_scale=cfg.neurogenesis.get(
+                "new_decoder_column_init_scale", 1.0
+            ),
             stability_lr_ratio=cfg.neurogenesis.get("stability_lr_ratio", 0.01),
             next_layer_lr_ratio=cfg.neurogenesis.get("next_layer_lr_ratio", 0.01),
+            next_layer_stability_lr_ratio=cfg.neurogenesis.get(
+                "next_layer_stability_lr_ratio", None
+            ),
             next_layer_optimization=cfg.neurogenesis.get(
                 "next_layer_optimization", "broad"
             ),
+            stability_replay_source=cfg.neurogenesis.get(
+                "stability_replay_source", "frozen_pre_growth"
+            ),
+            fit_replay_after_class=False,
             replay_old_limit=cfg.neurogenesis.get("replay_old_limit", None),
             stability_replay_mode=cfg.neurogenesis.get("stability_replay_mode", "ratio"),
             stability_replay_ratio=cfg.neurogenesis.get("stability_replay_ratio", 1.0),
@@ -2937,6 +2990,7 @@ def run(cfg: DictConfig) -> None:
             replay_ratio=cfg.replay.get("batch_ratio", 1.0),
             replay_mode=cfg.replay.get("sampling_mode", "ratio"),
             replay_per_class_ratio=cfg.replay.get("per_class_batch_ratio", 1.0),
+            fit_replay_after_class=False,
             device=device,
             logger=logger,
             **trainer_kwargs,

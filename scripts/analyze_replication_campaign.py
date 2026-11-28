@@ -89,6 +89,121 @@ def _paired_estimate(rows: list[dict], claim: dict) -> dict:
     }
 
 
+def _organic_growth_summary(
+    campaign: Path, manifest: dict, registry: dict
+) -> tuple[list[dict], dict]:
+    """Classify each unique (run_id, class_id, depth) loop separately from no-demand skips."""
+    secondary_claims = registry.get("secondary_mnist_claims") or []
+    organic_claim = next(
+        (c for c in secondary_claims if c.get("id") == "organic_capacity_discovery"),
+        {},
+    )
+    min_required = float(organic_claim.get("min_active_quota_stop_fraction", 0.80))
+
+    grouped_by_cond: dict[str, dict[tuple[str, int, int], list[dict[str, str]]]] = {}
+    seed_by_run: dict[str, int] = {}
+    for entry in manifest.get("runs", []):
+        if entry.get("status") != "completed":
+            continue
+        run_id = str(entry["run_id"])
+        condition = str(entry["condition"])
+        seed_by_run[run_id] = int(entry["seed"])
+        growth_file = campaign / run_id / "growth_trajectory.csv"
+        if not growth_file.is_file():
+            continue
+        rows = _read_csv(growth_file)
+        if not rows:
+            continue
+        cond_groups = grouped_by_cond.setdefault(condition, {})
+        for row in rows:
+            key = (run_id, int(row["class_id"]), int(row["depth"]))
+            cond_groups.setdefault(key, []).append(row)
+
+    if not grouped_by_cond:
+        return [], {
+            "min_active_quota_stop_fraction": min_required,
+            "primary_condition": None,
+            "verdict": "not_evaluated",
+            "by_condition": {},
+        }
+
+    summary_rows: list[dict] = []
+    by_condition: dict[str, dict] = {}
+    for condition, loops_map in grouped_by_cond.items():
+        loop_records = []
+        class_demand: dict[tuple[str, int], bool] = {}
+        run_ids: set[str] = set()
+        for (run_id, class_id, _depth), loop_rows in loops_map.items():
+            run_ids.add(run_id)
+            ordered = sorted(loop_rows, key=lambda r: int(r["round"]))
+            first, last = ordered[0], ordered[-1]
+            initial_outliers = int(first["initial_outliers"])
+            allowed_outliers = int(last["allowed_outliers"] or first["allowed_outliers"])
+            nodes_accepted = sum(int(r["nodes_accepted"]) for r in ordered)
+            unresolved = str(last["unresolved_outliers"]).strip().lower() == "true"
+            had_demand = (initial_outliers > allowed_outliers) or (nodes_accepted > 0)
+            if not had_demand:
+                outcome = "no_demand"
+            elif not unresolved:
+                outcome = "active_quota_stop"
+            else:
+                outcome = "unresolved_exhausted"
+            loop_records.append({"had_demand": had_demand, "outcome": outcome})
+            class_key = (run_id, class_id)
+            class_demand[class_key] = class_demand.get(class_key, False) or had_demand
+
+        total_loops = len(loop_records)
+        no_demand_loops = sum(1 for r in loop_records if r["outcome"] == "no_demand")
+        active_loops = sum(1 for r in loop_records if r["had_demand"])
+        active_quota_stop_loops = sum(
+            1 for r in loop_records if r["outcome"] == "active_quota_stop"
+        )
+        unresolved_exhausted_loops = sum(
+            1 for r in loop_records if r["outcome"] == "unresolved_exhausted"
+        )
+        overall_quota_stop_loops = no_demand_loops + active_quota_stop_loops
+        active_frac = (
+            active_quota_stop_loops / active_loops if active_loops > 0 else None
+        )
+        overall_frac = overall_quota_stop_loops / total_loops if total_loops > 0 else None
+        active_class_cov = (
+            sum(1 for had in class_demand.values() if had) / len(class_demand)
+            if class_demand
+            else None
+        )
+        if active_loops == 0:
+            verdict = "no_active_demand"
+        elif active_frac is not None and active_frac >= min_required:
+            verdict = "passed"
+        else:
+            verdict = "failed"
+
+        row_summary = {
+            "condition": condition,
+            "runs": len(run_ids),
+            "total_loops": total_loops,
+            "no_demand_loops": no_demand_loops,
+            "active_loops": active_loops,
+            "active_quota_stop_loops": active_quota_stop_loops,
+            "unresolved_exhausted_loops": unresolved_exhausted_loops,
+            "active_quota_stop_fraction": active_frac,
+            "overall_quota_stop_fraction": overall_frac,
+            "active_class_coverage": active_class_cov,
+            "min_required_fraction": min_required,
+            "verdict": verdict,
+        }
+        summary_rows.append(row_summary)
+        by_condition[condition] = row_summary
+
+    primary_cond = "ndl_intrinsic" if "ndl_intrinsic" in by_condition else next(iter(by_condition))
+    return summary_rows, {
+        "min_active_quota_stop_fraction": min_required,
+        "primary_condition": primary_cond,
+        "verdict": by_condition[primary_cond]["verdict"],
+        "by_condition": by_condition,
+    }
+
+
 def analyze(campaign: Path) -> dict:
     manifest = json.loads((campaign / "campaign_manifest.json").read_text(encoding="utf-8"))
     registry = yaml.safe_load((campaign / "claims.yaml").read_text(encoding="utf-8"))
@@ -162,9 +277,18 @@ def analyze(campaign: Path) -> dict:
             and primary["ci95_lower"] > primary["materiality_delta"]
         ):
             verdict = "contradicted"
-    result = {"claim": claim["id"], "verdict": verdict, "estimate": primary, "seeds": seeds}
+    organic_rows, organic_summary = _organic_growth_summary(campaign, manifest, registry)
+    result = {
+        "claim": claim["id"],
+        "verdict": verdict,
+        "estimate": primary,
+        "seeds": seeds,
+        "secondary_verdicts": {"organic_capacity_discovery": organic_summary},
+    }
     _write_csv(campaign / "paired_effects.csv", effects)
     _write_csv(campaign / "paired_summary.csv", summaries)
+    if organic_rows:
+        _write_csv(campaign / "organic_growth_summary.csv", organic_rows)
     (campaign / "primary_claim_verdict.json").write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8"
     )

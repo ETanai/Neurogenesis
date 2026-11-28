@@ -560,3 +560,365 @@ def test_paired_dataset_oracle_preserves_replay_state_and_rejects_disabled_sourc
             source_manifest=bad_source,
             run_name="cl_dataset_oracle",
         )
+
+
+def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path):
+    import yaml
+
+    from scripts.analyze_replication_campaign import analyze
+    from utils.replication_artifacts import GROWTH_TRAJECTORY_FIELDS
+
+    campaign = tmp_path / "campaign"
+    campaign.mkdir()
+    conditions = [
+        "ndl_dataset_oracle",
+        "cl_dataset_oracle",
+        "ndl_intrinsic",
+        "cl_intrinsic",
+        "ndl_no_replay",
+        "cl_no_replay",
+    ]
+    base_classes = [1, 7]
+    class_order = [1, 7, 0]
+    (campaign / "claims.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "primary_mnist_claim": {
+                    "id": "ndl_ir_beats_cl_ir",
+                    "treatment_condition": "ndl_intrinsic",
+                    "control_condition": "cl_intrinsic",
+                    "primary_endpoint": "final_test_macro_mse",
+                    "paired_seeds_required": 1,
+                    "materiality_relative_threshold": 0.05,
+                    "decision_rules": {
+                        "replicated": {"min_treatment_wins": 1, "ci95_upper_bound_below": 0.0},
+                        "contradicted": {"min_control_wins": 1},
+                    },
+                },
+                "secondary_mnist_claims": [
+                    {
+                        "id": "organic_capacity_discovery",
+                        "min_active_quota_stop_fraction": 0.80,
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    final_rows = []
+    manifest_runs = []
+    for cond in conditions:
+        run_id = f"{cond}_seed_100"
+        run_dir = campaign / run_id
+        run_dir.mkdir()
+        (run_dir / "run_manifest.json").write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "condition": cond,
+                    "seed": 100,
+                    "evidence_tier": "exploratory",
+                    "source_ndl_run_id": (
+                        f"ndl_{cond.removeprefix('cl_')}_seed_100"
+                        if cond.startswith("cl_")
+                        else None
+                    ),
+                    "parameter_count": 1000,
+                    "final_widths": [200, 100],
+                    "base_classes": base_classes,
+                    "class_order": class_order,
+                    "dataset_manifest": {"split_sha256": {"test": "abc"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (run_dir / "evaluation_trajectory.csv").open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(
+                fh,
+                fieldnames=[
+                    "split",
+                    "depth",
+                    "evaluated_class",
+                    "step",
+                    "mean_mse",
+                    "learned_status",
+                ],
+            )
+            w.writeheader()
+            for c, st in ((1, 2), (7, 2), (1, 3), (7, 3), (0, 3)):
+                w.writerow(
+                    {
+                        "split": "val",
+                        "depth": 1,
+                        "evaluated_class": c,
+                        "step": st,
+                        "mean_mse": 0.02,
+                        "learned_status": "learned",
+                    }
+                )
+            w.writerow(
+                {
+                    "split": "val",
+                    "depth": 1,
+                    "evaluated_class": 0,
+                    "step": 3,
+                    "mean_mse": 0.05,
+                    "learned_status": "unlearned",
+                }
+            )
+        final_rows.append(
+            {
+                "run_id": run_id,
+                "seed": 100,
+                "condition": cond,
+                "evaluated_class": "aggregate",
+                "macro_mse": 0.02,
+                "foreground_mse": 0.08,
+            }
+        )
+        final_rows.append(
+            {
+                "run_id": run_id,
+                "seed": 100,
+                "condition": cond,
+                "evaluated_class": "0",
+                "macro_mse": 0.02,
+                "foreground_mse": 0.08,
+            }
+        )
+        manifest_runs.append(
+            {
+                "run_id": run_id,
+                "condition": cond,
+                "seed": 100,
+                "status": "completed",
+            }
+        )
+
+    def _row(run_id, depth, rnd, init_out, final_out, nodes, reason, unres):
+        return {
+            "run_id": run_id,
+            "seed": 100,
+            "class_id": 0,
+            "depth": depth,
+            "round": rnd,
+            "width_before": 10,
+            "width_after": 10 + nodes,
+            "nodes_requested": nodes,
+            "nodes_accepted": nodes,
+            "threshold": 0.05,
+            "initial_outliers": init_out,
+            "final_outliers": final_out,
+            "allowed_outliers": 10,
+            "initial_mse": 0.06,
+            "final_mse": 0.03,
+            "plasticity_updates": 1,
+            "stability_updates": 1,
+            "next_layer_updates": 0,
+            "stop_reason": reason,
+            "budget_exhausted": unres,
+            "unresolved_outliers": unres,
+        }
+
+    # ndl_intrinsic has 1 no-demand loop (depth 0) + 1 active quota-stop multi-round loop (depth 1)
+    with (campaign / "ndl_intrinsic_seed_100" / "growth_trajectory.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_intrinsic_seed_100", 0, 0, 5, 5, 0, "outlier_quota_reached", False))
+        w.writerow(_row("ndl_intrinsic_seed_100", 1, 1, 30, 15, 1, "outlier_quota_reached", False))
+        w.writerow(_row("ndl_intrinsic_seed_100", 1, 2, 15, 8, 1, "outlier_quota_reached", False))
+
+    # ndl_dataset_oracle has 1 unresolved loop; ndl_no_replay has 1 active quota-stop loop
+    with (campaign / "ndl_dataset_oracle_seed_100" / "growth_trajectory.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_dataset_oracle_seed_100", 0, 1, 30, 20, 1, "class_cap_exhausted", True))
+    with (campaign / "ndl_no_replay_seed_100" / "growth_trajectory.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_no_replay_seed_100", 0, 1, 25, 9, 1, "outlier_quota_reached", False))
+
+    with (campaign / "final_test_metrics.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(final_rows[0]))
+        w.writeheader()
+        w.writerows(final_rows)
+
+    (campaign / "campaign_manifest.json").write_text(
+        json.dumps({"counts": {"failed": 0}, "runs": manifest_runs}), encoding="utf-8"
+    )
+
+    result = analyze(campaign)
+    assert (campaign / "organic_growth_summary.csv").is_file()
+    sec = result["secondary_verdicts"]["organic_capacity_discovery"]
+    ir = sec["by_condition"]["ndl_intrinsic"]
+    assert ir["total_loops"] == 2
+    assert ir["no_demand_loops"] == 1
+    assert ir["active_loops"] == 1
+    assert ir["active_quota_stop_loops"] == 1
+    assert ir["active_quota_stop_fraction"] == pytest.approx(1.0)
+    assert sec["verdict"] == "passed"
+
+
+def test_run_paper_config_resume_rejects_commit_and_config_mismatch(tmp_path: Path, patched_mnist):
+    import yaml
+
+    out_dir = tmp_path / "resume_guard"
+    cfg_path = tmp_path / "mini_resume.yaml"
+    cfg_data = {
+        "description": "Mini resume guard test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {
+            "run_name_prefix": "mini_resume",
+            "tracking_uri": f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}",
+        },
+        "runs": [
+            {
+                "name": "cl_no_replay",
+                "description": "Mini CL",
+                "overrides": [
+                    "data=mnist",
+                    "data.validation_fraction=0.25",
+                    "data.split_seed=20260819",
+                    "data.test_during_training=false",
+                    "experiment=mnist_incremental",
+                    "experiment.base_classes=[1,7]",
+                    "experiment.incremental_classes=[0]",
+                    "experiment.incremental_train_limit_per_class=4",
+                    "experiment.regime=cl",
+                    "replay.enabled=false",
+                    "training.pretrain_epochs=1",
+                    "training.incremental_epochs=1",
+                    "logging.mlflow.enabled=false",
+                ],
+            }
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    run_from_config(
+        cfg_path,
+        output_dir=out_dir,
+        resume=False,
+        source_git={"git_commit": "commit_aaa", "git_dirty": False},
+    )
+
+    with pytest.raises(ValueError, match="git commit changed"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_bbb", "git_dirty": False},
+        )
+
+    # Matching campaign commit but stale run commit must also reject
+    cm_path = out_dir / "campaign_manifest.json"
+    cm = json.loads(cm_path.read_text(encoding="utf-8"))
+    cm["git_commit"] = "commit_bbb"
+    cm_path.write_text(json.dumps(cm), encoding="utf-8")
+    with pytest.raises(ValueError, match="cached git_commit commit_aaa"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_bbb", "git_dirty": False},
+        )
+
+    # Restore commit_aaa and tamper with resolved_config.yaml -> SHA mismatch rejected
+    cm["git_commit"] = "commit_aaa"
+    cm_path.write_text(json.dumps(cm), encoding="utf-8")
+    resolved = out_dir / "cl_no_replay_seed_100" / "resolved_config.yaml"
+    resolved.write_text(resolved.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="resolved_config.yaml missing or SHA-256 mismatch"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_aaa", "git_dirty": False},
+        )
+
+
+def test_diagnostic_ir_logging_preserves_training_rng(tmp_path: Path):
+    import random
+    import numpy as np
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from models.ng_autoencoder import NGAutoEncoder
+    from scripts.run_experiments import (
+        _log_intrinsic_replay_examples,
+        _log_ir_quality_diagnostics,
+    )
+    from utils.intrinsic_replay import IntrinsicReplay
+
+    class _DummyLogger:
+        def log_metrics(self, *args, **kwargs):
+            return None
+
+        def log_dict(self, *args, **kwargs):
+            return None
+
+        def log_image(self, *args, **kwargs):
+            return None
+
+        def log_figure(self, *args, **kwargs):
+            return None
+
+    class _DM:
+        def get_class_dataset(self, cls, split="val"):
+            return TensorDataset(torch.rand(6, 1, 2, 2), torch.full((6,), int(cls)))
+
+    ae = NGAutoEncoder(
+        input_dim=4,
+        hidden_sizes=[2],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    ir = IntrinsicReplay(ae.encoder, ae.decoder, device=torch.device("cpu"))
+    ir.fit(DataLoader(TensorDataset(torch.rand(6, 4), torch.zeros(6, dtype=torch.long)), batch_size=3))
+
+    random.seed(99)
+    np.random.seed(99)
+    torch.manual_seed(99)
+    expected_py = random.random()
+    expected_np = float(np.random.rand())
+    expected_torch = torch.rand(4)
+
+    random.seed(99)
+    np.random.seed(99)
+    torch.manual_seed(99)
+    cfg = OmegaConf.create({"model": {"input_dim": 4}, "logging": {}})
+    _log_intrinsic_replay_examples(
+        ir,
+        classes=[0],
+        view_shape=(1, 2, 2),
+        logger=_DummyLogger(),
+        step=1,
+        samples_per_class=2,
+    )
+    _log_ir_quality_diagnostics(
+        ir,
+        ae,
+        _DM(),
+        [0],
+        view_shape=(1, 2, 2),
+        cfg=cfg,
+        device=torch.device("cpu"),
+        logger=_DummyLogger(),
+        step=1,
+    )
+    assert random.random() == expected_py
+    assert float(np.random.rand()) == expected_np
+    assert torch.equal(torch.rand(4), expected_torch)
+    assert ir.generated_counts == {}
+    assert ir.diagnostic_generated_counts[0] == 2

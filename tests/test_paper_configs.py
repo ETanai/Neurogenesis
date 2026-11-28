@@ -258,3 +258,33 @@ def test_mnist_confirmation_matches_frozen_confirmatory_candidate():
     assert runs["ndl_intrinsic"].experiment.threshold.refresh_source == "replay"
     assert runs["ndl_dataset_oracle"].experiment.threshold.refresh_source == "dataset"
     assert runs["ndl_no_replay"].experiment.threshold.refresh_source == "dataset"
+
+
+def test_mnist_emergent_validation_uses_fixed_base_thresholds_and_loose_caps():
+    data = OmegaConf.to_container(
+        OmegaConf.load(PAPER_DIR / "mnist_emergent_validation.yaml"), resolve=True
+    )
+    allow_record = bool(data.get("allow_unresolved_record", False))
+    runs = dict(_resolved_runs("mnist_emergent_validation.yaml"))
+    assert data["evidence_tier"] == "exploratory"
+    assert data["repetitions"] == 2
+    assert set(runs) == {
+        "ndl_dataset_oracle",
+        "cl_dataset_oracle",
+        "ndl_intrinsic",
+        "cl_intrinsic",
+        "ndl_no_replay",
+        "cl_no_replay",
+    }
+
+    for run_name, cfg in runs.items():
+        _validate_paper_run(cfg, run_name=run_name, allow_unresolved_record=allow_record)
+        assert cfg.model.activation == "sigmoid"
+        assert cfg.model.activation_latent == "identity"
+        if run_name.startswith("ndl_"):
+            assert cfg.experiment.threshold.refresh_before_class is False
+            assert list(cfg.neurogenesis.max_nodes_per_class) == [20, 20, 20, 20]
+            assert cfg.neurogenesis.max_nodes_stream is None
+            assert cfg.neurogenesis.stability_replay_source == "frozen_pre_growth"
+            assert cfg.neurogenesis.plasticity_new_decoder_lr_mode == "full_lr"
+            assert cfg.neurogenesis.next_layer_optimization == "paper_columns"

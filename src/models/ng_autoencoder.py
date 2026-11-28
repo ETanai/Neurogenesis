@@ -134,6 +134,8 @@ class NGAutoEncoder(nn.Module):
         self.decoder = nn.Sequential(*dec_layers)
         self.update_steps = 0
         self.plasticity_decoder_lr_ratio = 0.01
+        self.plasticity_new_decoder_lr_mode = "decoder_ratio"
+        self.new_decoder_column_init_scale = 1.0
         self.stability_lr_ratio = 0.01
         self.next_layer_optimization = "broad"
         self.neurogenesis_weight_decay = 0.0
@@ -280,7 +282,8 @@ class NGAutoEncoder(nn.Module):
         enc.add_plastic_nodes(num_new)
 
         dec_mirror = self._decoder_layer(level)
-        dec_mirror.adjust_input_size(num_new)
+        dec_init_scale = float(getattr(self, "new_decoder_column_init_scale", 1.0))
+        dec_mirror.adjust_input_size(num_new, init_scale=dec_init_scale)
 
         if level + 1 < len(self.hidden_sizes):
             enc_next = self._encoder_layer(level + 1)
@@ -333,10 +336,29 @@ class NGAutoEncoder(nn.Module):
     def _optim_plasticity(self, level: int, lr: float) -> AdamW:
         """
         Plasticity phase:
-        – train only the new (plastic) nodes at full learning rate
-        – freeze all mature (old) parameters
+        - train new encoder nodes at full learning rate
+        - freeze mature encoder parameters
+        - update mature decoder parameters at ``lr * plasticity_decoder_lr_ratio``
+        - when ``plasticity_new_decoder_lr_mode == "full_lr"``, update newly
+          appended mirror-decoder columns at full ``lr`` via slice-split shadow
+          parameters
         """
         small_lr = lr * float(getattr(self, "plasticity_decoder_lr_ratio", 0.01))
+        mode = str(
+            getattr(self, "plasticity_new_decoder_lr_mode", "decoder_ratio")
+            or "decoder_ratio"
+        ).lower()
+        if mode not in {"decoder_ratio", "full_lr"}:
+            raise ValueError(
+                f"Unknown plasticity_new_decoder_lr_mode {mode!r}. "
+                "Expected 'decoder_ratio' or 'full_lr'."
+            )
+        dec = self._decoder_layer(level)
+        columns = dec.last_new_input_slice()
+        if mode == "full_lr" and columns is not None and float(lr) != float(small_lr):
+            return self._optim_plasticity_split_decoder(
+                level=level, lr=float(lr), small_lr=float(small_lr), columns=columns
+            )
         return self._optim_lr_config(
             level=level,
             lr_p=lr,  # new encoder nodes
@@ -345,14 +367,134 @@ class NGAutoEncoder(nn.Module):
             lr_m_d=small_lr,  # old decoder nodes
         )
 
-    def _optim_stability(self, level: int, lr: float) -> AdamW:
+    def _optim_plasticity_split_decoder(
+        self,
+        *,
+        level: int,
+        lr: float,
+        small_lr: float,
+        columns: slice,
+    ) -> AdamW:
+        enc = self._encoder_layer(level)
+        dec = self._decoder_layer(level)
+
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+        new_enc = [p for p in enc.parameters_plastic()]
+        for p in new_enc:
+            p.requires_grad_(lr != 0)
+
+        param_groups: list[dict[str, object]] = []
+        if lr != 0 and new_enc:
+            param_groups.append({"params": new_enc, "lr": lr})
+
+        c0 = int(columns.start or 0)
+        c1 = int(columns.stop)
+        slice_bindings: list[
+            tuple[nn.Parameter, int, int, nn.Parameter | None, list[tuple[int, int, nn.Parameter]]]
+        ] = []
+        new_dec_shadows: list[nn.Parameter] = []
+        old_dec_shadows: list[nn.Parameter] = []
+
+        for weight in (dec.weight_mature, dec.weight_plastic):
+            if weight is None:
+                continue
+            in_f = int(weight.size(1))
+            w_c0 = max(0, min(c0, in_f))
+            w_c1 = max(w_c0, min(c1, in_f))
+            has_new = (w_c1 > w_c0) and (lr != 0)
+            has_old = (small_lr != 0) and (w_c0 > 0 or w_c1 < in_f)
+            if not (has_new or has_old):
+                continue
+            weight.requires_grad_(True)
+            w_new = (
+                nn.Parameter(weight[:, w_c0:w_c1].detach().clone(), requires_grad=True)
+                if has_new
+                else None
+            )
+            if w_new is not None:
+                new_dec_shadows.append(w_new)
+            old_parts: list[tuple[int, int, nn.Parameter]] = []
+            if small_lr != 0:
+                if w_c0 > 0:
+                    w_left = nn.Parameter(weight[:, :w_c0].detach().clone(), requires_grad=True)
+                    old_parts.append((0, w_c0, w_left))
+                    old_dec_shadows.append(w_left)
+                if w_c1 < in_f:
+                    w_right = nn.Parameter(weight[:, w_c1:].detach().clone(), requires_grad=True)
+                    old_parts.append((w_c1, in_f, w_right))
+                    old_dec_shadows.append(w_right)
+            slice_bindings.append((weight, w_c0, w_c1, w_new, old_parts))
+
+        if new_dec_shadows and lr != 0:
+            param_groups.append({"params": new_dec_shadows, "lr": lr})
+
+        bias_params = [b for b in (dec.bias_mature, dec.bias_plastic) if b is not None]
+        if small_lr != 0:
+            for b in bias_params:
+                b.requires_grad_(True)
+            old_dec_all = [*old_dec_shadows, *bias_params]
+            if old_dec_all:
+                param_groups.append({"params": old_dec_all, "lr": small_lr})
+
+        opt = AdamW(
+            param_groups,
+            weight_decay=float(getattr(self, "neurogenesis_weight_decay", 0.0)),
+        )
+
+        def _pre_step(_optimizer, _args, _kwargs) -> None:
+            for weight, w_c0, w_c1, w_new, old_parts in slice_bindings:
+                grad = weight.grad
+                if w_new is not None:
+                    w_new.grad = None if grad is None else grad[:, w_c0:w_c1].detach().clone()
+                for s0, s1, w_old in old_parts:
+                    w_old.grad = None if grad is None else grad[:, s0:s1].detach().clone()
+
+        def _post_step(_optimizer, _args, _kwargs) -> None:
+            with torch.no_grad():
+                for weight, w_c0, w_c1, w_new, old_parts in slice_bindings:
+                    if w_new is not None:
+                        weight[:, w_c0:w_c1].copy_(w_new.detach())
+                    for s0, s1, w_old in old_parts:
+                        weight[:, s0:s1].copy_(w_old.detach())
+                    weight.grad = None
+
+        orig_zero_grad = opt.zero_grad
+
+        def _zero_grad(set_to_none: bool = True) -> None:
+            orig_zero_grad(set_to_none=set_to_none)
+            for weight, *_ in slice_bindings:
+                if weight.grad is not None:
+                    if set_to_none:
+                        weight.grad = None
+                    else:
+                        weight.grad.zero_()
+
+        opt.zero_grad = _zero_grad  # type: ignore[method-assign]
+        opt.register_step_pre_hook(_pre_step)
+        opt.register_step_post_hook(_post_step)
+        return opt
+
+    def _optim_stability(
+        self, level: int, lr: float, *, apply_lr_ratio: bool = True
+    ) -> AdamW:
         """
         Stability phase:
-        – fine‐tune all weights (plastic+mature) at lr/100
+        - fine-tune all weights (plastic+mature) at ``lr * stability_lr_ratio``
+          unless ``apply_lr_ratio=False`` supplies an explicit effective LR.
         """
-        small_lr = lr * float(getattr(self, "stability_lr_ratio", 0.01))
+        effective_lr = (
+            lr * float(getattr(self, "stability_lr_ratio", 0.01))
+            if apply_lr_ratio
+            else float(lr)
+        )
         return self._optim_lr_config(
-            level=level, lr_p=small_lr, lr_m=small_lr, lr_p_d=small_lr, lr_m_d=small_lr
+            level=level,
+            lr_p=effective_lr,
+            lr_m=effective_lr,
+            lr_p_d=effective_lr,
+            lr_m_d=effective_lr,
         )
 
     def _optim_lr_config(
@@ -445,17 +587,21 @@ class NGAutoEncoder(nn.Module):
             columns = enc.last_new_input_slice()
             param_groups = []
             handles = []
+            frozen_column_snapshots: list[tuple[nn.Parameter, int, int, Tensor]] = []
 
             for p in self.parameters():
                 p.requires_grad_(False)
 
             if columns is not None:
+                c0 = int(columns.start or 0)
+                c1 = int(columns.stop)
                 for weight in (enc.weight_mature, enc.weight_plastic):
                     if weight is None:
                         continue
                     weight.requires_grad_(True)
                     handles.append(weight.register_hook(self._mask_columns_hook(columns)))
                     param_groups.append({"params": [weight], "lr": lr})
+                    frozen_column_snapshots.append((weight, c0, c1, weight.detach().clone()))
 
             dec_plastic = list(dec.parameters_plastic())
             for p in dec_plastic:
@@ -468,6 +614,17 @@ class NGAutoEncoder(nn.Module):
                     param_groups,
                     weight_decay=float(getattr(self, "neurogenesis_weight_decay", 0.0)),
                 )
+                if frozen_column_snapshots:
+
+                    def _restore_masked_columns(_optimizer, _args, _kwargs) -> None:
+                        with torch.no_grad():
+                            for weight, s0, s1, snap in frozen_column_snapshots:
+                                if s0 > 0:
+                                    weight[:, :s0].copy_(snap[:, :s0])
+                                if s1 < weight.size(1):
+                                    weight[:, s1:].copy_(snap[:, s1:])
+
+                    opt.register_step_post_hook(_restore_masked_columns)
                 opt._ng_hook_handles = handles  # type: ignore[attr-defined]
                 return opt
 
@@ -525,8 +682,9 @@ class NGAutoEncoder(nn.Module):
         epoch_logger: Optional[Callable[[int, EpochSummary], None]] = None,
         replay_loss_weight: float = 1.0,
         replay_interleave_batches: bool = False,
+        apply_lr_ratio: bool = True,
     ):
-        opt = self._optim_stability(level, lr)
+        opt = self._optim_stability(level, lr, apply_lr_ratio=apply_lr_ratio)
         es = EarlyStopper(**early_stop_cfg) if early_stop_cfg else None
         return self._run_epoch_loop(
             loader,
@@ -560,6 +718,7 @@ class NGAutoEncoder(nn.Module):
         loop_label: str = "train",
         replay_loss_weight: float = 1.0,
         replay_interleave_batches: bool = False,
+        profile_cuda: bool = False,
     ) -> Dict[str, list[float]]:
         """
         Generic train loop:
@@ -591,11 +750,11 @@ class NGAutoEncoder(nn.Module):
             for batch in pbar:
                 # -- data transfer timing --
                 t0 = perf_counter()
-                if torch.cuda.is_available():
+                if profile_cuda and torch.cuda.is_available():
                     torch.cuda.synchronize()
                 x = batch[0].to(device, non_blocking=True)
                 x = x.view(x.size(0), -1)
-                if torch.cuda.is_available():
+                if profile_cuda and torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t1 = perf_counter()
                 t_data += t1 - t0
@@ -630,7 +789,7 @@ class NGAutoEncoder(nn.Module):
                             n_new = 0
                         else:
                             x = torch.cat([x, replay_batch], dim=0)
-                if torch.cuda.is_available():
+                if profile_cuda and torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t1 = perf_counter()
                 t_concat += t1 - t0
@@ -648,7 +807,7 @@ class NGAutoEncoder(nn.Module):
                         x_hat, target = result
                     else:
                         x_hat = result
-                if torch.cuda.is_available():
+                if profile_cuda and torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t1 = perf_counter()
                 t_forward += t1 - t0
@@ -668,7 +827,7 @@ class NGAutoEncoder(nn.Module):
                     )
                 else:
                     loss = per_sample_error.mean()
-                if torch.cuda.is_available():
+                if profile_cuda and torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t1 = perf_counter()
                 t_loss += t1 - t0
@@ -676,7 +835,7 @@ class NGAutoEncoder(nn.Module):
                 # -- backward timing --
                 t0 = perf_counter()
                 loss.backward()
-                if torch.cuda.is_available():
+                if profile_cuda and torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t1 = perf_counter()
                 t_backward += t1 - t0
@@ -685,7 +844,7 @@ class NGAutoEncoder(nn.Module):
                 t0 = perf_counter()
                 optim.step()
                 self.update_steps += 1
-                if torch.cuda.is_available():
+                if profile_cuda and torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t1 = perf_counter()
                 t_step += t1 - t0
@@ -766,6 +925,8 @@ class NGAutoEncoder(nn.Module):
         for module in self.encoder:
             if isinstance(module, NGLinear):
                 module.promote_plastic_to_mature()
+                module.clear_new_input_span()
         for module in self.decoder:
             if isinstance(module, NGLinear):
                 module.promote_plastic_to_mature()
+                module.clear_new_input_span()

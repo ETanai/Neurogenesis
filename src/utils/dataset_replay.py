@@ -22,11 +22,27 @@ class DatasetReplay:
         self.stats: Dict[int, Dict[str, torch.Tensor]] = {}
         self._class_weights: Dict[int, float] = {}
         self.generated_counts: Dict[int, int] = {}
+        self.diagnostic_generated_counts: Dict[int, int] = {}
+
+    def _record_generated(self, cls: int, count: int, counter: str = "train") -> None:
+        mode = str(counter or "train").lower()
+        if mode == "train":
+            target = self.generated_counts
+        elif mode == "diagnostic":
+            target = self.diagnostic_generated_counts
+        elif mode == "none":
+            return
+        else:
+            raise ValueError(
+                f"Unknown generated counter {counter!r}. Expected 'train', 'diagnostic', or 'none'."
+            )
+        target[int(cls)] = int(target.get(int(cls), 0)) + int(count)
 
     def reset(self) -> None:
         self.stats.clear()
         self._class_weights = {}
         self.generated_counts.clear()
+        self.diagnostic_generated_counts.clear()
 
     def _normalize_samples(self, samples: torch.Tensor) -> torch.Tensor:
         flat = samples.view(samples.size(0), -1)
@@ -106,18 +122,21 @@ class DatasetReplay:
             int(cls): {
                 "count": float(stats.get("count", 0)),
                 "generated_count": float(self.generated_counts.get(int(cls), 0)),
+                "diagnostic_generated_count": float(
+                    self.diagnostic_generated_counts.get(int(cls), 0)
+                ),
             }
             for cls, stats in self.stats.items()
         }
 
-    def _sample_from_class(self, cls: int, n: int) -> torch.Tensor:
+    def _sample_from_class(self, cls: int, n: int, *, counter: str = "train") -> torch.Tensor:
         if cls not in self.stats:
             raise KeyError(f"No dataset replay samples stored for class {cls}")
         samples = self.stats[cls]["samples"]
         if samples.numel() == 0:
             raise RuntimeError(f"Replay buffer for class {cls} is empty")
         idx = torch.randint(0, samples.size(0), (n,), device=samples.device)
-        self.generated_counts[int(cls)] = int(self.generated_counts.get(int(cls), 0)) + int(n)
+        self._record_generated(int(cls), int(n), counter=counter)
         return samples.index_select(0, idx).to(self.device)
 
     @torch.no_grad()
@@ -127,6 +146,7 @@ class DatasetReplay:
         n: int,
         *,
         class_weights: Dict[int, float] | None = None,
+        counter: str = "train",
     ) -> torch.Tensor:
         if not self.stats:
             raise RuntimeError("Dataset replay buffer is empty; call fit() first.")
@@ -145,10 +165,12 @@ class DatasetReplay:
             parts: list[torch.Tensor] = []
             for cls_idx, count in zip(*torch.unique(draws, return_counts=True)):
                 parts.append(
-                    self._sample_from_class(int(classes[int(cls_idx)]), int(count))
+                    self._sample_from_class(
+                        int(classes[int(cls_idx)]), int(count), counter=counter
+                    )
                 )
             return torch.cat(parts, dim=0)
-        return self._sample_from_class(int(cls), int(n))
+        return self._sample_from_class(int(cls), int(n), counter=counter)
 
     @torch.no_grad()
     def sample_images_with_labels(
@@ -157,9 +179,10 @@ class DatasetReplay:
         n: int,
         *,
         class_weights: Dict[int, float] | None = None,
+        counter: str = "train",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if cls is not None:
-            samples = self._sample_from_class(int(cls), int(n))
+            samples = self._sample_from_class(int(cls), int(n), counter=counter)
             labels = torch.full((int(n),), int(cls), dtype=torch.long, device=samples.device)
             return samples, labels
 
@@ -181,7 +204,7 @@ class DatasetReplay:
         for cls_idx, count in zip(*torch.unique(draws, return_counts=True)):
             cls_value = int(classes[int(cls_idx)])
             count_int = int(count)
-            samples = self._sample_from_class(cls_value, count_int)
+            samples = self._sample_from_class(cls_value, count_int, counter=counter)
             parts.append(samples)
             labels.append(
                 torch.full((count_int,), cls_value, dtype=torch.long, device=samples.device)
@@ -196,8 +219,9 @@ class DatasetReplay:
         *,
         view_shape: tuple[int, ...] | None = None,
         class_weights: Dict[int, float] | None = None,
+        counter: str = "train",
     ) -> torch.Tensor:
-        flat = self.sample_images(cls, n, class_weights=class_weights)
+        flat = self.sample_images(cls, n, class_weights=class_weights, counter=counter)
         if view_shape is not None:
             return flat.view(n, *view_shape)
         return flat

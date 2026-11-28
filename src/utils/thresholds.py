@@ -41,27 +41,29 @@ class ThresholdEstimator:
         """Return thresholds (one per encoder level) based on provided data."""
 
         thresholds: list[float] = []
+        was_training = bool(getattr(self.model, "training", True))
         self.model.eval()
         quantile = torch.tensor(self.config.percentile, device=self.device)
 
-        with torch.no_grad():
-            for level in range(len(self.model.hidden_sizes)):
-                errs: list[torch.Tensor] = []
-                for batch in loader:
-                    x = batch[0].to(self.device, non_blocking=True)
-                    recon = self.model.forward_partial(x, level)
-                    err = self.model.reconstruction_error(recon, x)
-                    errs.append(err.detach().cpu())
+        try:
+            with torch.no_grad():
+                for level in range(len(self.model.hidden_sizes)):
+                    errs: list[torch.Tensor] = []
+                    for batch in loader:
+                        x = batch[0].to(self.device, non_blocking=True)
+                        recon = self.model.forward_partial(x, level)
+                        err = self.model.reconstruction_error(recon, x)
+                        errs.append(err.detach().cpu())
 
-                if errs:
-                    all_errs = torch.cat(errs)
-                    thr = torch.quantile(all_errs, quantile.item())
-                    value = float(thr.item() + self.config.margin)
-                    thresholds.append(max(value, self.config.minimum))
-                else:
-                    thresholds.append(float("inf"))
-
-        self.model.train()
+                    if errs:
+                        all_errs = torch.cat(errs)
+                        thr = torch.quantile(all_errs, quantile.item())
+                        value = float(thr.item() + self.config.margin)
+                        thresholds.append(max(value, self.config.minimum))
+                    else:
+                        thresholds.append(float("inf"))
+        finally:
+            self.model.train(was_training)
         return thresholds
 
 

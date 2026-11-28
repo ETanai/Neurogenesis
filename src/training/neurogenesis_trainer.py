@@ -45,9 +45,14 @@ class NeurogenesisTrainer:
         early_stop_cfg: dict = None,
         objective_mode: str = "paper_level_ae",
         plasticity_decoder_lr_ratio: float = 0.01,
+        plasticity_new_decoder_lr_mode: str = "decoder_ratio",
+        new_decoder_column_init_scale: float = 1.0,
         stability_lr_ratio: float = 0.01,
         next_layer_lr_ratio: float = 0.01,
+        next_layer_stability_lr_ratio: float | None = None,
         next_layer_optimization: str = "broad",
+        stability_replay_source: str = "frozen_pre_growth",
+        fit_replay_after_class: bool = True,
         replay_old_limit: int | None = None,
         stability_replay_mode: str = "ratio",
         stability_replay_ratio: float = 1.0,
@@ -170,14 +175,39 @@ class NeurogenesisTrainer:
         self.mean_layer_losses = mean_layer_losses
         self.early_stop_cfg = early_stop_cfg
         self.plasticity_decoder_lr_ratio = float(plasticity_decoder_lr_ratio)
+        self.plasticity_new_decoder_lr_mode = str(
+            plasticity_new_decoder_lr_mode or "decoder_ratio"
+        ).lower()
+        if self.plasticity_new_decoder_lr_mode not in {"decoder_ratio", "full_lr"}:
+            raise ValueError(
+                "Unknown plasticity_new_decoder_lr_mode "
+                f"'{plasticity_new_decoder_lr_mode}'. Expected 'decoder_ratio' or 'full_lr'."
+            )
+        self.new_decoder_column_init_scale = float(new_decoder_column_init_scale)
+        if self.new_decoder_column_init_scale < 0.0:
+            raise ValueError("new_decoder_column_init_scale must be non-negative")
         self.stability_lr_ratio = float(stability_lr_ratio)
         self.next_layer_lr_ratio = float(next_layer_lr_ratio)
+        self.next_layer_stability_lr_ratio = (
+            None
+            if next_layer_stability_lr_ratio is None
+            else float(next_layer_stability_lr_ratio)
+        )
         self.next_layer_optimization = str(next_layer_optimization or "broad").lower()
         if self.next_layer_optimization not in {"broad", "paper_columns"}:
             raise ValueError(
                 "Unknown next_layer_optimization "
                 f"'{next_layer_optimization}'. Expected 'broad' or 'paper_columns'."
             )
+        self.stability_replay_source = str(
+            stability_replay_source or "frozen_pre_growth"
+        ).lower()
+        if self.stability_replay_source not in {"frozen_pre_growth", "live"}:
+            raise ValueError(
+                "Unknown stability_replay_source "
+                f"'{stability_replay_source}'. Expected 'frozen_pre_growth' or 'live'."
+            )
+        self.fit_replay_after_class = bool(fit_replay_after_class)
         # Some integrations construct the controller before the model is
         # attached (for example, Lightning wrappers and lightweight test
         # doubles).  Keep construction side-effect free in that case; the real
@@ -185,6 +215,8 @@ class NeurogenesisTrainer:
         if self.ae is not None:
             self.ae.neurogenesis_weight_decay = self.weight_decay
             self.ae.plasticity_decoder_lr_ratio = self.plasticity_decoder_lr_ratio
+            self.ae.plasticity_new_decoder_lr_mode = self.plasticity_new_decoder_lr_mode
+            self.ae.new_decoder_column_init_scale = self.new_decoder_column_init_scale
             self.ae.stability_lr_ratio = self.stability_lr_ratio
             self.ae.next_layer_optimization = self.next_layer_optimization
         self.objective_mode = str(objective_mode or "paper_level_ae").lower()
@@ -443,12 +475,18 @@ class NeurogenesisTrainer:
 
         ratio = max(float(ratio), 0.0)
 
+        active_ir = self.ir
+        if self.stability_replay_source == "frozen_pre_growth":
+            snapshot_fn = getattr(self.ir, "snapshot_for_stabilization", None)
+            if callable(snapshot_fn):
+                active_ir = snapshot_fn()
+
         def _set_remaining(value: int | None) -> None:
             nonlocal remaining
             remaining = value
 
         def _sample(batch_size: int) -> Optional[torch.Tensor]:
-            sync_fn = getattr(self.ir, "sync_encoder_latent_dim", None)
+            sync_fn = getattr(active_ir, "sync_encoder_latent_dim", None)
             if callable(sync_fn):
                 try:
                     sync_fn()
@@ -462,6 +500,7 @@ class NeurogenesisTrainer:
                     device=device,
                     remaining_ref=lambda: remaining,
                     update_remaining=_set_remaining,
+                    replay_source=active_ir,
                 )
             take = int(math.ceil(batch_size * ratio))
             if take <= 0:
@@ -472,10 +511,10 @@ class NeurogenesisTrainer:
                 take = min(take, remaining)
                 remaining -= take
             labels = None
-            if hasattr(self.ir, "sample_images_with_labels"):
-                replay_flat, labels = self.ir.sample_images_with_labels(None, take)
+            if hasattr(active_ir, "sample_images_with_labels"):
+                replay_flat, labels = active_ir.sample_images_with_labels(None, take)
             else:
-                replay_flat = self.ir.sample_images(None, take)
+                replay_flat = active_ir.sample_images(None, take)
             actual_take = int(replay_flat.size(0))
             self._replay_counters["samples"] = (
                 int(self._replay_counters.get("samples", 0)) + actual_take
@@ -497,8 +536,10 @@ class NeurogenesisTrainer:
         device: torch.device,
         remaining_ref: Callable[[], int | None],
         update_remaining: Callable[[int | None], None],
+        replay_source: Any = None,
     ) -> Optional[torch.Tensor]:
         """Sample replay examples from every old class, matching the paper description."""
+        source_ir = self.ir if replay_source is None else replay_source
         if not old_classes:
             return None
         per_class = int(
@@ -521,10 +562,10 @@ class NeurogenesisTrainer:
             if take <= 0:
                 continue
             labels = None
-            if hasattr(self.ir, "sample_images_with_labels"):
-                replay_flat, labels = self.ir.sample_images_with_labels(cls, take)
+            if hasattr(source_ir, "sample_images_with_labels"):
+                replay_flat, labels = source_ir.sample_images_with_labels(cls, take)
             else:
-                replay_flat = self.ir.sample_images(cls, take)
+                replay_flat = source_ir.sample_images(cls, take)
                 labels = torch.full(
                     (int(replay_flat.size(0)),), int(cls), dtype=torch.long
                 )
@@ -1629,6 +1670,8 @@ class NeurogenesisTrainer:
         level: int,
         class_id: Any | None = None,
         iteration: int = 0,
+        *,
+        shuffle_outliers: bool = False,
     ):
         device = self._model_device()
 
@@ -1654,25 +1697,35 @@ class NeurogenesisTrainer:
             pin_memory=loader.pin_memory,
         )
 
-        # 1) Collect all per-sample errors into a single flat Tensor
+        # 1) Collect all per-sample errors into a single flat Tensor without building autograd graphs
         errors = []
         activations = []
         collect_diagnostics = self._outlier_criterion_diagnostics_enabled(level)
-        for batch in evaluation_loader:
-            x, _ = batch
-            x = x.to(device, non_blocking=True)
-            latent = None
-            if collect_diagnostics:
-                try:
-                    recon, latent = self.ae.forward_partial(x, level, ret_lat=True)
-                except TypeError:
-                    recon = self.ae.forward_partial(x, level)
-            else:
-                recon = self.ae.forward_partial(x, level)
-            err = self.ae.reconstruction_error(recon, x)  # shape: [batch_size]
-            errors.append(err.detach().cpu())
-            if latent is not None:
-                activations.append(latent.detach().float().cpu().reshape(-1))
+        was_training = bool(getattr(self.ae, "training", False))
+        eval_fn = getattr(self.ae, "eval", None)
+        if callable(eval_fn):
+            eval_fn()
+        try:
+            with torch.no_grad():
+                for batch in evaluation_loader:
+                    x, _ = batch
+                    x = x.to(device, non_blocking=True)
+                    latent = None
+                    if collect_diagnostics:
+                        try:
+                            recon, latent = self.ae.forward_partial(x, level, ret_lat=True)
+                        except TypeError:
+                            recon = self.ae.forward_partial(x, level)
+                    else:
+                        recon = self.ae.forward_partial(x, level)
+                    err = self.ae.reconstruction_error(recon, x)  # shape: [batch_size]
+                    errors.append(err.detach().cpu())
+                    if latent is not None:
+                        activations.append(latent.detach().float().cpu().reshape(-1))
+        finally:
+            train_fn = getattr(self.ae, "train", None)
+            if callable(train_fn):
+                train_fn(was_training)
         errors = torch.cat(errors)  # [N]
         stats_key = (str("unknown" if class_id is None else class_id), int(level), int(iteration))
         stats = {
@@ -1751,7 +1804,7 @@ class NeurogenesisTrainer:
         outlier_loader = DataLoader(
             subset,
             batch_size=loader.batch_size,
-            shuffle=False,
+            shuffle=bool(shuffle_outliers) and len(outlier_indices) > 0,
             num_workers=loader.num_workers,
             pin_memory=loader.pin_memory,
         )
@@ -1885,7 +1938,7 @@ class NeurogenesisTrainer:
             stop_reason: str | None = None
             iteration_idx = 0
             n_outliers, outliers_loader, total_seen = self._get_outliers(
-                loader, level, class_id=class_id, iteration=iteration_idx
+                loader, level, class_id=class_id, iteration=iteration_idx, shuffle_outliers=True
             )
             fraction = n_outliers / max(total_seen, 1)
             self._log_outlier_metrics(
@@ -2184,7 +2237,11 @@ class NeurogenesisTrainer:
                 added += 1
                 iteration_idx += 1
                 n_outliers, outliers_loader, total_seen = self._get_outliers(
-                    loader, level, class_id=class_id, iteration=iteration_idx
+                    loader,
+                    level,
+                    class_id=class_id,
+                    iteration=iteration_idx,
+                    shuffle_outliers=True,
                 )
                 self._log_outlier_metrics(
                     class_id=class_id,
@@ -2322,10 +2379,16 @@ class NeurogenesisTrainer:
                     train_mature_encoder=True,
                 )
                 phase_es_cfg = self._build_phase_early_stop_cfg(level + 1, phase="stability")
+                nl_stab_ratio = (
+                    self.stability_lr_ratio
+                    if self.next_layer_stability_lr_ratio is None
+                    else float(self.next_layer_stability_lr_ratio)
+                )
+                nl_stab_lr = self.base_lr * nl_stab_ratio
                 self._call_stability_phase(
                     loader=loader,
                     level=level + 1,
-                    lr=self.base_lr * self.next_layer_lr_ratio,
+                    lr=nl_stab_lr,
                     epochs=self.stability_epochs,
                     old_x=replay_sampler,
                     replay_only=False,
@@ -2334,6 +2397,7 @@ class NeurogenesisTrainer:
                     early_stop_cfg=phase_es_cfg,
                     forward_fn=self._phase_forward_fn(level + 1, "stability"),
                     replay_loss_weight=self.stability_replay_loss_weight,
+                    apply_lr_ratio=False,
                 )
                 nl_upd = int(getattr(self.ae, "update_steps", 0)) - upd_nl0
                 self.phase_metrics["next_layer_wall_seconds"] = float(self.phase_metrics["next_layer_wall_seconds"]) + (time.perf_counter() - t_nl0)
@@ -2508,15 +2572,15 @@ class NeurogenesisTrainer:
             elif self.unresolved_outlier_action == "error":
                 raise RuntimeError(message)
 
-        loader = tqdm(
-            loader,
-            desc=f"[Class {class_id}] Fitting IR",
-            unit="batch",
-            leave=False,
-        )
-        if self.ir is not None:
+        if self.ir is not None and self.fit_replay_after_class:
+            fit_loader = tqdm(
+                loader,
+                desc=f"[Class {class_id}] Fitting IR",
+                unit="batch",
+                leave=False,
+            )
             t_irfit0 = time.perf_counter()
-            self.ir.fit(loader)
+            self.ir.fit(fit_loader)
             self.phase_metrics["replay_fit_wall_seconds"] = float(self.phase_metrics["replay_fit_wall_seconds"]) + (time.perf_counter() - t_irfit0)
         self.log_global_sizes()
 

@@ -31,15 +31,21 @@ class _MemMNIST(Dataset):
 
 
 class _ListSampler(Sampler[int]):
-    """Sampler with mutable index list."""
+    """Sampler with mutable index list and optional per-epoch shuffling."""
 
-    def __init__(self, idxs: Sequence[int]):
+    def __init__(self, idxs: Sequence[int], *, shuffle: bool = False):
         self.idxs = list(idxs)
+        self.shuffle = bool(shuffle)
 
-    def set(self, idxs: Sequence[int] | torch.Tensor) -> None:
+    def set(self, idxs: Sequence[int] | torch.Tensor, *, shuffle: bool | None = None) -> None:
         self.idxs = list(idxs)
+        if shuffle is not None:
+            self.shuffle = bool(shuffle)
 
     def __iter__(self):
+        if self.shuffle and len(self.idxs) > 1:
+            perm = torch.randperm(len(self.idxs)).tolist()
+            return iter([self.idxs[i] for i in perm])
         return iter(self.idxs)
 
     def __len__(self) -> int:
@@ -222,7 +228,7 @@ class MNISTDataModule(pl.LightningDataModule):
         allowed = self._split_index_sets["train"]
         all_idxs = (self.full_train.targets == class_id).nonzero(as_tuple=True)[0].tolist()
         idxs = [idx for idx in all_idxs if idx in allowed]
-        self.train_sampler.set(idxs)
+        self.train_sampler.set(idxs, shuffle=False)
         return self._train_loader
 
     def get_combined_dataloader(self, class_ids: Sequence[int]) -> DataLoader:
@@ -232,7 +238,7 @@ class MNISTDataModule(pl.LightningDataModule):
         mask = torch.isin(self.full_train.targets, cls)
         all_idxs = mask.nonzero(as_tuple=True)[0].tolist()
         idxs = [idx for idx in all_idxs if idx in allowed]
-        self.train_sampler.set(idxs)
+        self.train_sampler.set(idxs, shuffle=False)
         return self._train_loader
 
     def get_class_dataset(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from typing import Dict, List, Optional
 
@@ -28,6 +29,7 @@ class IncrementalTrainer:
         replay_ratio: float = 1.0,
         replay_mode: str = "ratio",
         replay_per_class_ratio: float = 1.0,
+        fit_replay_after_class: bool = True,
         device: Optional[torch.device] = None,
         logger: Optional[object] = None,
     ) -> None:
@@ -43,6 +45,7 @@ class IncrementalTrainer:
                 f"Unknown replay_mode '{replay_mode}'. Expected 'ratio' or 'paper'."
             )
         self.replay_per_class_ratio = max(0.0, float(replay_per_class_ratio))
+        self.fit_replay_after_class = bool(fit_replay_after_class)
         self.logger = logger
 
         if device is None:
@@ -70,17 +73,28 @@ class IncrementalTrainer:
         recon = out["recon"] if isinstance(out, dict) else out
         return F.mse_loss(recon, batch.view(batch.size(0), -1))
 
-    def _augment_with_replay(self, inputs: Tensor) -> Tensor:
+    def _augment_with_replay(
+        self,
+        inputs: Tensor,
+        *,
+        eligible_classes: Optional[List[int]] = None,
+    ) -> Tensor:
         if self.ir is None or not self.ir.available_classes():
+            return inputs
+        classes = (
+            [int(cls) for cls in self.ir.available_classes()]
+            if eligible_classes is None
+            else [int(cls) for cls in eligible_classes]
+        )
+        if not classes:
             return inputs
         if self.replay_mode == "ratio" and self.replay_ratio <= 0:
             return inputs
 
         n_new = inputs.size(0)
         if self.replay_mode == "paper":
-            classes = list(self.ir.available_classes())
             per_class = int(math.ceil(self.replay_per_class_ratio * n_new))
-            if not classes or per_class <= 0:
+            if per_class <= 0:
                 return inputs
             replay_chunks = [self.ir.sample_images(cls, per_class) for cls in classes]
             replay_flat = torch.cat(replay_chunks, dim=0)
@@ -93,7 +107,19 @@ class IncrementalTrainer:
         if n_replay <= 0:
             return inputs
 
-        replay_flat = self.ir.sample_images(None, n_replay)
+        available_set = {int(cls) for cls in self.ir.available_classes()}
+        if set(classes) != available_set:
+            if "class_weights" in inspect.signature(self.ir.sample_images).parameters:
+                weights = {cls: 1.0 / len(classes) for cls in classes}
+                replay_flat = self.ir.sample_images(None, n_replay, class_weights=weights)
+            else:
+                draws = torch.randint(0, len(classes), (n_replay,))
+                parts = []
+                for cls_idx, count in zip(*torch.unique(draws, return_counts=True)):
+                    parts.append(self.ir.sample_images(classes[int(cls_idx)], int(count)))
+                replay_flat = torch.cat(parts, dim=0)
+        else:
+            replay_flat = self.ir.sample_images(None, n_replay)
         replay_tensor = replay_flat.view(n_replay, *inputs.shape[1:]).to(inputs.device)
         return torch.cat([inputs, replay_tensor], dim=0)
 
@@ -105,9 +131,11 @@ class IncrementalTrainer:
         self.ae.set_requires_grad(freeze_old=False)
 
         optimizer = self._ensure_optimizer()
-
-        if self.ir is not None:
-            self.ir.fit(loader)
+        eligible_classes = (
+            [int(cls) for cls in self.ir.available_classes() if int(cls) != int(class_id)]
+            if self.ir is not None
+            else None
+        )
 
         history: Dict[str, List[float]] = {"train_loss": []}
 
@@ -116,7 +144,9 @@ class IncrementalTrainer:
             for batch in loader:
                 images, _ = batch
                 images = images.to(self.device, non_blocking=True)
-                mixed = self._augment_with_replay(images)
+                mixed = self._augment_with_replay(
+                    images, eligible_classes=eligible_classes
+                )
 
                 loss = self._step_loss(mixed)
                 optimizer.zero_grad(set_to_none=True)
@@ -135,7 +165,7 @@ class IncrementalTrainer:
                 )
 
         self.history[class_id] = history
-        if self.ir is not None:
+        if self.ir is not None and self.fit_replay_after_class:
             self.ir.fit(loader)
 
     # ------------------------------------------------------------------
