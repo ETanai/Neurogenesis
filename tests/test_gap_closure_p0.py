@@ -1046,6 +1046,30 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
             )
     cm_path.write_text(orig_cm_raw, encoding="utf-8")
 
+    # Non-object run_manifest.json ("null", '"foo"', "[]") and stringified final_widths must fail on resume
+    rm_file = out_dir / "cl_no_replay_seed_100" / "run_manifest.json"
+    orig_rm_raw = rm_file.read_text(encoding="utf-8")
+    for raw_bad in ("null", '"foo"', "[]"):
+        rm_file.write_text(raw_bad, encoding="utf-8")
+        with pytest.raises(ValueError, match="must be a JSON object"):
+            run_from_config(
+                cfg_path,
+                output_dir=out_dir,
+                resume=True,
+                source_git={"git_commit": "commit_aaa", "git_dirty": False},
+            )
+    rm_str_w = json.loads(orig_rm_raw)
+    rm_str_w["final_widths"] = [str(w) for w in rm_str_w["final_widths"]]
+    rm_file.write_text(json.dumps(rm_str_w), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid integer"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_aaa", "git_dirty": False},
+        )
+    rm_file.write_text(orig_rm_raw, encoding="utf-8")
+
     # Verify clean resume skips execution completely
     monkeypatch.setattr(
         rpc,
@@ -2041,6 +2065,21 @@ def test_run_paper_config_random_seed_resume_preserves_frozen_roster(
                 source_git={"git_commit": "commit_rand", "git_dirty": False},
             )
 
+    # Restore valid state and test non-object run_manifest.json ("[]", "null", '"foo"') on random resume
+    (out_dir / "campaign_manifest.json").write_text(orig_cm_text, encoding="utf-8")
+    rm100_file = out_dir / "cl_no_replay_seed_100" / "run_manifest.json"
+    orig_rm100_text = rm100_file.read_text(encoding="utf-8")
+    for raw_bad in ("[]", "null", '"foo"'):
+        rm100_file.write_text(raw_bad, encoding="utf-8")
+        with pytest.raises(ValueError, match="must be a JSON object"):
+            run_from_config(
+                cfg_path,
+                output_dir=out_dir,
+                resume=True,
+                source_git={"git_commit": "commit_rand", "git_dirty": False},
+            )
+    rm100_file.write_text(orig_rm100_text, encoding="utf-8")
+
     # Multi-rep random resume must still enforce exact integer seed.base even with matching digests
     bad_base_cfg = dict(cfg_data, seed={"base": 100.5, "strategy": "random"})
     bad_base_yaml = yaml.safe_dump(bad_base_cfg, sort_keys=False)
@@ -2293,3 +2332,63 @@ def test_run_paper_config_summary_plotting_uses_archived_config(
 
     assert captured["config_path"] == out_dir / "campaign_config.yaml"
     assert captured["description"] == "Original Desc"
+
+
+def test_selected_seed_resume_rejects_missing_or_malformed_expected_run_ids(
+    tmp_path: Path, patched_mnist
+):
+    import yaml
+
+    out_dir = tmp_path / "selected_seed_guard"
+    cfg_path = tmp_path / "mini_two_seeds.yaml"
+    cfg_data = {
+        "description": "Selected-seed resume roster validation",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 2,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_sel"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": _mini_cl_overrides()},
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+    run_from_config(
+        cfg_path,
+        output_dir=out_dir,
+        resume=False,
+        selected_seed=100,
+        source_git={"git_commit": "commit_sel", "git_dirty": False},
+    )
+
+    cm_path = out_dir / "campaign_manifest.json"
+    orig_cm = json.loads(cm_path.read_text(encoding="utf-8"))
+
+    # Missing expected_run_ids must reject selected_seed=101 resume without running seed 101
+    cm_missing = dict(orig_cm)
+    cm_missing.pop("expected_run_ids", None)
+    missing_text = json.dumps(cm_missing)
+    cm_path.write_text(missing_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="Cannot resume selected_seed=101"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            selected_seed=101,
+            source_git={"git_commit": "commit_sel", "git_dirty": False},
+        )
+    assert not (out_dir / "cl_no_replay_seed_101").exists()
+    assert cm_path.read_text(encoding="utf-8") == missing_text
+
+    # Non-list expected_run_ids must also reject selected_seed=101 resume without running seed 101
+    cm_malformed = dict(orig_cm, expected_run_ids="cl_no_replay_seed_101")
+    cm_path.write_text(json.dumps(cm_malformed), encoding="utf-8")
+    with pytest.raises(ValueError, match="Cannot resume selected_seed=101"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            selected_seed=101,
+            source_git={"git_commit": "commit_sel", "git_dirty": False},
+        )
+    assert not (out_dir / "cl_no_replay_seed_101").exists()

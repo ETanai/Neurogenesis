@@ -238,7 +238,15 @@ def assert_paired_capacity_parity(
             raise ValueError(
                 f"Source NDL manifest for paired CL control '{run_name}' is missing required key '{req_key}'."
             )
-    source_widths = [int(w) for w in source_manifest["final_widths"]]
+    for list_key in ("final_widths", "mirrored_decoder_widths", "class_order"):
+        if not isinstance(source_manifest[list_key], list):
+            raise ValueError(
+                f"Source NDL manifest for paired CL control '{run_name}' invalid list field '{list_key}'."
+            )
+    ctx = f"source_manifest ({run_name})"
+    source_widths = [
+        _parse_exact_int(w, field="final_widths", context=ctx) for w in source_manifest["final_widths"]
+    ]
     cl_widths = [int(w) for w in cl_cfg.model.hidden_sizes]
     if not source_widths or cl_widths != source_widths:
         raise ValueError(
@@ -247,7 +255,10 @@ def assert_paired_capacity_parity(
         )
     input_dim = int(cl_cfg.model.input_dim)
     expected_decoder = list(reversed(cl_widths[:-1])) + [input_dim]
-    source_decoder = [int(w) for w in source_manifest["mirrored_decoder_widths"]]
+    source_decoder = [
+        _parse_exact_int(w, field="mirrored_decoder_widths", context=ctx)
+        for w in source_manifest["mirrored_decoder_widths"]
+    ]
     if expected_decoder != source_decoder:
         raise ValueError(
             f"Paired CL control '{run_name}' mirrored decoder widths {expected_decoder} "
@@ -261,13 +272,14 @@ def assert_paired_capacity_parity(
         activation_last=cl_cfg.model.activation_last,
     )
     cl_params = int(sum(p.numel() for p in probe_model.parameters()))
-    source_params = int(source_manifest["parameter_count"])
+    source_params = _parse_exact_int(source_manifest["parameter_count"], field="parameter_count", context=ctx)
     if source_params <= 0 or cl_params != source_params:
         raise ValueError(
             f"Paired CL control '{run_name}' parameter count {cl_params} does not match "
             f"source NDL parameter count {source_params}."
         )
-    if int(cl_cfg.seed) != int(source_manifest["seed"]):
+    source_seed = _parse_exact_int(source_manifest["seed"], field="seed", context=ctx)
+    if int(cl_cfg.seed) != source_seed:
         raise ValueError(
             f"Paired CL control '{run_name}' seed {cl_cfg.seed} does not match "
             f"source NDL seed {source_manifest.get('seed')}."
@@ -275,7 +287,9 @@ def assert_paired_capacity_parity(
     cl_order = [int(c) for c in cl_cfg.experiment.base_classes] + [
         int(c) for c in cl_cfg.experiment.incremental_classes
     ]
-    source_order = [int(c) for c in source_manifest["class_order"]]
+    source_order = [
+        _parse_exact_int(c, field="class_order", context=ctx) for c in source_manifest["class_order"]
+    ]
     if not source_order or cl_order != source_order:
         raise ValueError(
             f"Paired CL control '{run_name}' class order {cl_order} does not match "
@@ -577,16 +591,27 @@ def run_from_config(
                     f"Cannot resume campaign in {summary_root}: claims.yaml hash changed."
                 )
         if selected_seed is not None:
-            existing_partial = bool(existing_campaign.get("partial_seed_subset", False))
+            existing_partial = existing_campaign.get("partial_seed_subset") is True
             existing_expected = existing_campaign.get("expected_run_ids")
             selected_expected = [f"{name}_seed_{selected_seed}" for name in run_names]
-            if not existing_partial or (
-                isinstance(existing_expected, list) and set(existing_expected) != set(selected_expected)
+            selected_expected_set = set(selected_expected)
+            if (
+                not existing_partial
+                or not isinstance(existing_expected, list)
+                or len(existing_expected) != len(selected_expected)
+                or any(not isinstance(rid, str) for rid in existing_expected)
+                or set(existing_expected) != selected_expected_set
             ):
                 raise ValueError(
                     f"Cannot resume selected_seed={selected_seed} into campaign {summary_root}: "
-                    "existing campaign_manifest.json tracks a full or different campaign roster."
+                    "existing campaign_manifest.json tracks a full, malformed, or different campaign roster."
                 )
+            for entry in existing_campaign.get("runs") or []:
+                if not isinstance(entry, Mapping) or entry.get("run_id") not in selected_expected_set:
+                    raise ValueError(
+                        f"Cannot resume selected_seed={selected_seed} into campaign {summary_root}: "
+                        f"existing manifest contains run outside selected seed roster: {entry!r}."
+                    )
         if strategy == "random" and repetitions > 1:
             seeds = _recover_resume_seeds(
                 existing_campaign,
@@ -773,7 +798,34 @@ def run_from_config(
                             f"Cannot resume {run_id}: cached dataset split_sha256 {rec_splits} "
                             "could not be verified against live datamodule."
                         )
-                    completed_sizes[run_name] = [int(w) for w in cached_rm.get("final_widths", [])]
+                    if cached_rm.get("run_id") != run_id or cached_rm.get("condition") != run_name:
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached run_manifest.json identity mismatch "
+                            f"(run_id={cached_rm.get('run_id')!r}, condition={cached_rm.get('condition')!r})."
+                        )
+                    cached_seed = _parse_exact_int(
+                        cached_rm.get("seed"),
+                        field="seed",
+                        context=f"{run_id}/run_manifest.json",
+                    )
+                    if cached_seed != seed_value:
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached seed {cached_seed} != expected {seed_value}."
+                        )
+                    raw_cached_widths = cached_rm.get("final_widths")
+                    if not isinstance(raw_cached_widths, list) or not raw_cached_widths:
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached run_manifest.json missing valid final_widths."
+                        )
+                    cached_widths = [
+                        _parse_exact_int(w, field="final_widths", context=f"{run_id}/run_manifest.json")
+                        for w in raw_cached_widths
+                    ]
+                    if any(w <= 0 for w in cached_widths):
+                        raise ValueError(
+                            f"Cannot resume {run_id}: non-positive cached final_widths {cached_widths}."
+                        )
+                    completed_sizes[run_name] = cached_widths
                     completed_manifests[run_name] = cached_rm
                     run_manifests.append(cached_rm)
                     manifest_synced = False
