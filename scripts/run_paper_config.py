@@ -92,6 +92,52 @@ def _generate_seeds(num_reps: int, seed_cfg: dict) -> list[int]:
     return [base + i for i in range(num_reps)]
 
 
+def _validate_manifest_runs_roster(
+    existing_campaign: Mapping[str, Any],
+    *,
+    allowed_conditions: set[str],
+    allowed_seeds: set[int],
+    summary_root: Path,
+    context_label: str,
+) -> None:
+    raw_runs = existing_campaign.get("runs")
+    if not isinstance(raw_runs, list):
+        raise ValueError(
+            f"Cannot resume {context_label} in {summary_root}: "
+            "campaign_manifest.json 'runs' must be a list."
+        )
+    seen_ids: set[str] = set()
+    for entry in raw_runs:
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"Cannot resume {context_label} in {summary_root}: "
+                f"invalid run manifest row {entry!r}."
+            )
+        entry_rid = entry.get("run_id")
+        entry_cond = entry.get("condition")
+        if not isinstance(entry_rid, str) or not isinstance(entry_cond, str):
+            raise ValueError(
+                f"Cannot resume {context_label} in {summary_root}: "
+                f"non-string run_id or condition in row {entry!r}."
+            )
+        entry_seed = _parse_exact_int(
+            entry.get("seed"),
+            field="seed",
+            context=f"{summary_root}/campaign_manifest.json",
+        )
+        if (
+            entry_cond not in allowed_conditions
+            or entry_seed not in allowed_seeds
+            or entry_rid != f"{entry_cond}_seed_{entry_seed}"
+            or entry_rid in seen_ids
+        ):
+            raise ValueError(
+                f"Cannot resume {context_label} in {summary_root}: "
+                f"conflicting or out-of-roster manifest entry {entry!r}."
+            )
+        seen_ids.add(entry_rid)
+
+
 def _recover_resume_seeds(
     existing_campaign: Mapping[str, Any],
     *,
@@ -144,20 +190,13 @@ def _recover_resume_seeds(
                 "inconsistent frozen seed roster in expected_run_ids."
             )
 
-    recovered_set = set(recovered_seeds)
-    for entry in existing_campaign.get("runs") or []:
-        if not isinstance(entry, Mapping):
-            continue
-        entry_seed = _parse_exact_int(
-            entry.get("seed"),
-            field="seed",
-            context=f"{summary_root}/campaign_manifest.json",
-        )
-        if entry_seed not in recovered_set:
-            raise ValueError(
-                f"Cannot resume campaign in {summary_root}: run entry seed {entry_seed} "
-                f"is absent from recovered roster {recovered_seeds}."
-            )
+    _validate_manifest_runs_roster(
+        existing_campaign,
+        allowed_conditions=expected_cond_set,
+        allowed_seeds=set(recovered_seeds),
+        summary_root=summary_root,
+        context_label="campaign",
+    )
     return recovered_seeds
 
 
@@ -533,6 +572,7 @@ def run_from_config(
     archived_config = summary_root / "campaign_config.yaml"
 
     seeds: list[int] | None = None
+    existing_campaign: dict[str, Any] | None = None
     campaign_manifest_path = summary_root / "campaign_manifest.json"
     if resume and campaign_manifest_path.is_file():
         existing_campaign = json.loads(campaign_manifest_path.read_text(encoding="utf-8"))
@@ -606,12 +646,13 @@ def run_from_config(
                     f"Cannot resume selected_seed={selected_seed} into campaign {summary_root}: "
                     "existing campaign_manifest.json tracks a full, malformed, or different campaign roster."
                 )
-            for entry in existing_campaign.get("runs") or []:
-                if not isinstance(entry, Mapping) or entry.get("run_id") not in selected_expected_set:
-                    raise ValueError(
-                        f"Cannot resume selected_seed={selected_seed} into campaign {summary_root}: "
-                        f"existing manifest contains run outside selected seed roster: {entry!r}."
-                    )
+            _validate_manifest_runs_roster(
+                existing_campaign,
+                allowed_conditions=set(run_names),
+                allowed_seeds={selected_seed},
+                summary_root=summary_root,
+                context_label=f"selected_seed={selected_seed}",
+            )
         if strategy == "random" and repetitions > 1:
             seeds = _recover_resume_seeds(
                 existing_campaign,
@@ -625,6 +666,16 @@ def run_from_config(
         seeds = _generate_seeds(repetitions, seed_cfg)
     if selected_seed is not None and selected_seed not in seeds:
         raise ValueError(f"Seed {selected_seed} is absent from the frozen campaign: {seeds}")
+    if resume and existing_campaign is not None and selected_seed is None and not (
+        strategy == "random" and repetitions > 1
+    ):
+        _validate_manifest_runs_roster(
+            existing_campaign,
+            allowed_conditions=set(run_names),
+            allowed_seeds=set(seeds),
+            summary_root=summary_root,
+            context_label="campaign",
+        )
 
     if claims_src and claims_src.is_file():
         shutil.copy2(claims_src, archived_claims)

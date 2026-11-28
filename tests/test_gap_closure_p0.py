@@ -2392,3 +2392,23 @@ def test_selected_seed_resume_rejects_missing_or_malformed_expected_run_ids(
             source_git={"git_commit": "commit_sel", "git_dirty": False},
         )
     assert not (out_dir / "cl_no_replay_seed_101").exists()
+
+    # Conflicting row seed/condition, non-list runs ({}), or non-string run_id must reject with ValueError
+    bad_manifests = [
+        dict(orig_cm, runs=[dict(orig_cm["runs"][0], seed=101)]),
+        dict(orig_cm, runs=[dict(orig_cm["runs"][0], condition="other_cond")]),
+        dict(orig_cm, runs={}),
+        dict(orig_cm, runs=[dict(orig_cm["runs"][0], run_id=["cl_no_replay_seed_100"])]),
+    ]
+    for bad_cm in bad_manifests:
+        bad_text = json.dumps(bad_cm)
+        cm_path.write_text(bad_text, encoding="utf-8")
+        with pytest.raises(ValueError, match="Cannot resume selected_seed=100"):
+            run_from_config(
+                cfg_path,
+                output_dir=out_dir,
+                resume=True,
+                selected_seed=100,
+                source_git={"git_commit": "commit_sel", "git_dirty": False},
+            )
+        assert cm_path.read_text(encoding="utf-8") == bad_text
