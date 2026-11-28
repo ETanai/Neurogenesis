@@ -481,6 +481,7 @@ def run_from_config(
         1,
     )
     seed_cfg = data.get("seed", {}) or {}
+    _parse_exact_int(seed_cfg.get("base", 42), field="seed.base", context=str(config_path))
     strategy = str(seed_cfg.get("strategy", "sequential")).lower()
     runs = _ensure_runs(data.get("runs", []))
     run_names = [str(run_spec.get("name", "run")) for run_spec in runs]
@@ -520,64 +521,68 @@ def run_from_config(
     campaign_manifest_path = summary_root / "campaign_manifest.json"
     if resume and campaign_manifest_path.is_file():
         existing_campaign = OmegaConf.to_container(OmegaConf.load(campaign_manifest_path), resolve=True)
-        if isinstance(existing_campaign, dict):
-            if bool(current_git.get("git_dirty", False)) or bool(
-                existing_campaign.get("git_dirty", False)
-            ):
+        if not isinstance(existing_campaign, dict):
+            raise ValueError(
+                f"Cannot resume campaign in {summary_root}: "
+                f"{campaign_manifest_path.name} must be a JSON object."
+            )
+        if bool(current_git.get("git_dirty", False)) or bool(
+            existing_campaign.get("git_dirty", False)
+        ):
+            raise ValueError(
+                f"Cannot resume campaign in {summary_root}: dirty git working tree detected "
+                f"(current_dirty={bool(current_git.get('git_dirty', False))}, "
+                f"cached_dirty={bool(existing_campaign.get('git_dirty', False))})."
+            )
+        old_hash = existing_campaign.get("config_sha256")
+        cur_hash = pinned_config_sha256
+        if old_hash and cur_hash and old_hash != cur_hash:
+            raise ValueError(
+                f"Cannot resume campaign in {summary_root}: config hash changed "
+                f"({old_hash} != {cur_hash})."
+            )
+        if archived_config.is_file():
+            arch_hash = sha256_file(archived_config)
+            if old_hash and arch_hash and old_hash != arch_hash:
                 raise ValueError(
-                    f"Cannot resume campaign in {summary_root}: dirty git working tree detected "
-                    f"(current_dirty={bool(current_git.get('git_dirty', False))}, "
-                    f"cached_dirty={bool(existing_campaign.get('git_dirty', False))})."
+                    f"Cannot resume campaign in {summary_root}: archived campaign_config.yaml hash changed "
+                    f"({old_hash} != {arch_hash})."
                 )
-            old_hash = existing_campaign.get("config_sha256")
-            cur_hash = pinned_config_sha256
-            if old_hash and cur_hash and old_hash != cur_hash:
+            if cur_hash and arch_hash and cur_hash != arch_hash:
                 raise ValueError(
-                    f"Cannot resume campaign in {summary_root}: config hash changed "
-                    f"({old_hash} != {cur_hash})."
+                    f"Cannot resume campaign in {summary_root}: archived campaign_config.yaml hash differs "
+                    f"from {config_path} ({arch_hash} != {cur_hash})."
                 )
-            if archived_config.is_file():
-                arch_hash = sha256_file(archived_config)
-                if old_hash and arch_hash and old_hash != arch_hash:
-                    raise ValueError(
-                        f"Cannot resume campaign in {summary_root}: archived campaign_config.yaml hash changed "
-                        f"({old_hash} != {arch_hash})."
-                    )
-                if cur_hash and arch_hash and cur_hash != arch_hash:
-                    raise ValueError(
-                        f"Cannot resume campaign in {summary_root}: archived campaign_config.yaml hash differs "
-                        f"from {config_path} ({arch_hash} != {cur_hash})."
-                    )
-            old_commit = str(existing_campaign.get("git_commit", "") or "")
-            if (
-                old_commit
-                and current_commit != "unknown"
-                and old_commit != "unknown"
-                and old_commit != current_commit
-            ):
+        old_commit = str(existing_campaign.get("git_commit", "") or "")
+        if (
+            old_commit
+            and current_commit != "unknown"
+            and old_commit != "unknown"
+            and old_commit != current_commit
+        ):
+            raise ValueError(
+                f"Cannot resume campaign in {summary_root}: git commit changed "
+                f"({old_commit} != {current_commit})."
+            )
+        old_source_sha = existing_campaign.get("source_sha256")
+        if old_source_sha and old_source_sha != current_source_sha:
+            raise ValueError(
+                f"Cannot resume campaign in {summary_root}: training source hash changed "
+                f"({old_source_sha} != {current_source_sha})."
+            )
+        if claims_src and claims_src.is_file() and archived_claims.is_file():
+            if sha256_file(claims_src) != sha256_file(archived_claims):
                 raise ValueError(
-                    f"Cannot resume campaign in {summary_root}: git commit changed "
-                    f"({old_commit} != {current_commit})."
+                    f"Cannot resume campaign in {summary_root}: claims.yaml hash changed."
                 )
-            old_source_sha = existing_campaign.get("source_sha256")
-            if old_source_sha and old_source_sha != current_source_sha:
-                raise ValueError(
-                    f"Cannot resume campaign in {summary_root}: training source hash changed "
-                    f"({old_source_sha} != {current_source_sha})."
-                )
-            if claims_src and claims_src.is_file() and archived_claims.is_file():
-                if sha256_file(claims_src) != sha256_file(archived_claims):
-                    raise ValueError(
-                        f"Cannot resume campaign in {summary_root}: claims.yaml hash changed."
-                    )
-            if strategy == "random" and repetitions > 1:
-                seeds = _recover_resume_seeds(
-                    existing_campaign,
-                    run_names=run_names,
-                    repetitions=repetitions,
-                    summary_root=summary_root,
-                    selected_seed=selected_seed,
-                )
+        if strategy == "random" and repetitions > 1:
+            seeds = _recover_resume_seeds(
+                existing_campaign,
+                run_names=run_names,
+                repetitions=repetitions,
+                summary_root=summary_root,
+                selected_seed=selected_seed,
+            )
 
     if seeds is None:
         seeds = _generate_seeds(repetitions, seed_cfg)
@@ -599,6 +604,7 @@ def run_from_config(
         )
 
     run_manifests: list[dict[str, Any]] = []
+    manifest_synced = False
     process_run_index = 0
     active_seeds = [selected_seed] if selected_seed is not None else list(seeds)
     expected_run_ids = [
@@ -754,6 +760,7 @@ def run_from_config(
                     completed_sizes[run_name] = [int(w) for w in cached_rm.get("final_widths", [])]
                     completed_manifests[run_name] = cached_rm
                     run_manifests.append(cached_rm)
+                    manifest_synced = False
                     continue
 
             if sha256_file(archived_config) != pinned_config_sha256:
@@ -898,6 +905,7 @@ def run_from_config(
                     partial_seed_subset=partial_seed_subset,
                     expected_config_sha256=pinned_config_sha256,
                 )
+                manifest_synced = True
                 completed_sizes[run_name] = [int(size) for size in result["model"].hidden_sizes]
                 completed_manifests[run_name] = rm
             finally:
@@ -907,12 +915,34 @@ def run_from_config(
                     torch.cuda.empty_cache()
             if on_run_completed is not None:
                 on_run_completed(run_dir, rm)
+            if sha256_file(archived_config) != pinned_config_sha256:
+                raise ValueError(
+                    f"Archived campaign config {archived_config} drifted after {run_id}: "
+                    f"expected {pinned_config_sha256}, found {sha256_file(archived_config)!r}."
+                )
+
+    if run_manifests and not manifest_synced:
+        update_campaign_manifest(
+            campaign_dir=summary_root,
+            campaign_id=campaign_id,
+            config_path=archived_config,
+            run_manifests=run_manifests,
+            source_git=current_git,
+            expected_run_ids=expected_run_ids,
+            partial_seed_subset=partial_seed_subset,
+            expected_config_sha256=pinned_config_sha256,
+        )
 
     if experiment_name and selected_seed is None:
+        if sha256_file(archived_config) != pinned_config_sha256:
+            raise ValueError(
+                f"Archived campaign config {archived_config} drifted before summary plotting: "
+                f"expected {pinned_config_sha256}, found {sha256_file(archived_config)!r}."
+            )
         print(f"\n=== Generating summary artifacts for experiment '{experiment_name}' ===")
         try:
             plot_from_config(
-                config_path,
+                archived_config,
                 figure_path,
                 json_path=json_path,
                 experiment_name_override=experiment_name,
@@ -921,7 +951,7 @@ def run_from_config(
             if config_path.stem == "figure4":
                 panels_path = summary_root / f"{config_path.stem}_panels.png"
                 plot_figure4_panels(
-                    config_path,
+                    archived_config,
                     panels_path,
                     experiment_name_override=experiment_name,
                 )

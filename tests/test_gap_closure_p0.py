@@ -1897,21 +1897,21 @@ def test_run_paper_config_rejects_campaign_config_archive_drift(
     cfg_path.write_bytes(raw_bytes)
     orig_sha = sha256_bytes(raw_bytes)
 
-    # 1) Archive tampered between runs via on_run_completed must fail before condition 2 trains
+    # 1) Archive tampered between runs via on_run_completed must fail immediately after run 1
     out_between = tmp_path / "drift_between"
 
     def _tamper_between(run_dir: Path, rm: dict) -> None:
         if rm["condition"] == "cl_no_replay":
             (out_between / "campaign_config.yaml").write_bytes(raw_bytes + b"\n# drifted between runs\n")
 
-    with pytest.raises(ValueError, match="drifted before running"):
+    with pytest.raises(ValueError, match="drifted"):
         run_from_config(cfg_path, output_dir=out_between, resume=False, on_run_completed=_tamper_between)
 
     cm_between = json.loads((out_between / "campaign_manifest.json").read_text(encoding="utf-8"))
     assert cm_between["config_sha256"] == orig_sha
     assert not (out_between / "cl_no_replay_b_seed_100").exists()
 
-    # 2) Archive tampered mid-run must fail before publishing a certified manifest for the edited YAML
+    # 2) Archive tampered mid-run must fail before certifying edited YAML, and restoring + resuming reconciles
     out_during = tmp_path / "drift_during"
     call_counter = {"n": 0}
 
@@ -1924,13 +1924,50 @@ def test_run_paper_config_rejects_campaign_config_archive_drift(
 
     monkeypatch.setattr(rpc, "run", _run_and_tamper_second)
     with pytest.raises(ValueError, match="drifted before manifest update"):
-        run_from_config(cfg_path, output_dir=out_during, resume=False)
+        run_from_config(
+            cfg_path,
+            output_dir=out_during,
+            resume=False,
+            source_git={"git_commit": "commit_drift", "git_dirty": False},
+        )
 
     cm_during = json.loads((out_during / "campaign_manifest.json").read_text(encoding="utf-8"))
     assert cm_during["config_sha256"] == orig_sha
+    assert cm_during["counts"]["pending"] == 1
     assert len(cm_during["runs"]) == 1
     rm2 = json.loads((out_during / "cl_no_replay_b_seed_100" / "run_manifest.json").read_text(encoding="utf-8"))
     assert rm2["status"] == "completed"
+
+    (out_during / "campaign_config.yaml").write_bytes(raw_bytes)
+    monkeypatch.setattr(
+        rpc,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not re-run completed cached runs")),
+    )
+    run_from_config(
+        cfg_path,
+        output_dir=out_during,
+        resume=True,
+        source_git={"git_commit": "commit_drift", "git_dirty": False},
+    )
+    cm_reconciled = json.loads((out_during / "campaign_manifest.json").read_text(encoding="utf-8"))
+    assert cm_reconciled["counts"] == {"completed": 2, "failed": 0, "pending": 0, "total": 2}
+    assert len(cm_reconciled["runs"]) == 2
+    assert evaluate_campaign_test(out_during).is_file()
+
+    # 3) Archive tampered in final run's on_run_completed callback must raise rather than succeed
+    monkeypatch.setattr(rpc, "run", real_run)
+    cfg_one_path = tmp_path / "mini_one_cond_cb.yaml"
+    cfg_one_data = dict(cfg_data, runs=[cfg_data["runs"][0]])
+    one_bytes = yaml.safe_dump(cfg_one_data, sort_keys=False).encode("utf-8")
+    cfg_one_path.write_bytes(one_bytes)
+    out_final_cb = tmp_path / "drift_final_cb"
+
+    def _tamper_final_cb(run_dir: Path, rm: dict) -> None:
+        (out_final_cb / "campaign_config.yaml").write_bytes(one_bytes + b"\n# drifted in final callback\n")
+
+    with pytest.raises(ValueError, match="drifted after"):
+        run_from_config(cfg_one_path, output_dir=out_final_cb, resume=False, on_run_completed=_tamper_final_cb)
 
 
 def test_run_paper_config_random_seed_resume_preserves_frozen_roster(
@@ -1974,6 +2011,42 @@ def test_run_paper_config_random_seed_resume_preserves_frozen_roster(
 
     cm_partial = json.loads((out_dir / "campaign_manifest.json").read_text(encoding="utf-8"))
     assert cm_partial["expected_run_ids"] == ["cl_no_replay_seed_100", "cl_no_replay_seed_101"]
+
+    # Non-object campaign_manifest.json ("[]") must fail instead of falling through to seed generation
+    from utils.replication_artifacts import sha256_file
+
+    orig_cfg_text = cfg_path.read_text(encoding="utf-8")
+    orig_arch_bytes = (out_dir / "campaign_config.yaml").read_bytes()
+    orig_cm_text = (out_dir / "campaign_manifest.json").read_text(encoding="utf-8")
+    (out_dir / "campaign_manifest.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_rand", "git_dirty": False},
+        )
+
+    # Multi-rep random resume must still enforce exact integer seed.base even with matching digests
+    bad_base_cfg = dict(cfg_data, seed={"base": 100.5, "strategy": "random"})
+    bad_base_yaml = yaml.safe_dump(bad_base_cfg, sort_keys=False)
+    cfg_path.write_text(bad_base_yaml, encoding="utf-8")
+    (out_dir / "campaign_config.yaml").write_text(bad_base_yaml, encoding="utf-8")
+    bad_cm = json.loads(orig_cm_text)
+    bad_cm["config_sha256"] = sha256_file(cfg_path)
+    (out_dir / "campaign_manifest.json").write_text(json.dumps(bad_cm), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid integer"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_rand", "git_dirty": False},
+        )
+
+    # Restore valid state before clean resume verification
+    cfg_path.write_text(orig_cfg_text, encoding="utf-8")
+    (out_dir / "campaign_config.yaml").write_bytes(orig_arch_bytes)
+    (out_dir / "campaign_manifest.json").write_text(orig_cm_text, encoding="utf-8")
 
     # On resume, even if _generate_seeds would draw [102, 103], runner recovers [100, 101] and skips 100
     monkeypatch.setattr(rpc, "_generate_seeds", lambda *_a, **_kw: [102, 103])
@@ -2053,3 +2126,119 @@ def test_single_rep_random_campaign_enforces_exact_int_seed_base(tmp_path: Path,
         cm_path.write_text(json.dumps(cm), encoding="utf-8")
         with pytest.raises(ValueError, match="Invalid integer"):
             evaluate_campaign_test(out_dir)
+
+
+def test_evaluate_campaign_test_uses_preflight_verified_artifacts_and_strict_fields(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import scripts.evaluate_replication_test as eval_mod
+    from utils.replication_artifacts import sha256_file
+    import yaml
+
+    out_dir = tmp_path / "strict_preflight_eval"
+    cfg_path = tmp_path / "mini_two.yaml"
+    cfg_data = {
+        "description": "Strict preflight and TOCTOU test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_strict"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": _mini_cl_overrides()},
+            {"name": "cl_no_replay_b", "description": "Cond B", "overrides": _mini_cl_overrides()},
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+    run_from_config(cfg_path, output_dir=out_dir, resume=False)
+
+    orig_eval = eval_mod.evaluate_run_on_test
+    run2_dir = out_dir / "cl_no_replay_b_seed_100"
+    run2_rm_path = run2_dir / "run_manifest.json"
+    orig_run2_rm_text = run2_rm_path.read_text(encoding="utf-8")
+    seen_calls: list[Path] = []
+
+    def _eval_and_mutate_second(path: Path, **kwargs):
+        seen_calls.append(path)
+        rows = orig_eval(path, **kwargs)
+        if len(seen_calls) == 1:
+            tampered = json.loads(orig_run2_rm_text)
+            tampered["campaign_id"] = "tampered_campaign"
+            run2_rm_path.write_text(json.dumps(tampered), encoding="utf-8")
+        return rows
+
+    monkeypatch.setattr(eval_mod, "evaluate_run_on_test", _eval_and_mutate_second)
+    out_csv = evaluate_campaign_test(out_dir)
+    assert len(seen_calls) == 2
+    with out_csv.open(encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert {r["campaign_id"] for r in csv_rows} == {out_dir.name}
+
+    # Restore real evaluator & run2 manifest
+    monkeypatch.setattr(eval_mod, "evaluate_run_on_test", orig_eval)
+    run2_rm_path.write_text(orig_run2_rm_text, encoding="utf-8")
+
+    # Removing learned classes from final.pt must fail even with updated SHA-256
+    ckpt2_path = run2_dir / "checkpoints" / "final.pt"
+    orig_ckpt2_bytes = ckpt2_path.read_bytes()
+    payload = torch.load(ckpt2_path, map_location="cpu", weights_only=True)
+    payload.pop("learned", None)
+    torch.save(payload, ckpt2_path)
+    rm_no_learned = json.loads(orig_run2_rm_text)
+    rm_no_learned["checkpoints"]["sha256"]["final"] = sha256_file(ckpt2_path)
+    run2_rm_path.write_text(json.dumps(rm_no_learned), encoding="utf-8")
+    with pytest.raises(ValueError, match="learned"):
+        evaluate_campaign_test(out_dir, overwrite=True)
+
+    # Restore checkpoint; empty final_widths in run_manifest.json must fail
+    ckpt2_path.write_bytes(orig_ckpt2_bytes)
+    rm_empty_widths = json.loads(orig_run2_rm_text)
+    rm_empty_widths["final_widths"] = []
+    run2_rm_path.write_text(json.dumps(rm_empty_widths), encoding="utf-8")
+    with pytest.raises(ValueError, match="final_widths"):
+        evaluate_campaign_test(out_dir, overwrite=True)
+
+
+def test_run_paper_config_summary_plotting_uses_archived_config(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import scripts.run_paper_config as rpc
+    import yaml
+
+    out_dir = tmp_path / "plot_pin"
+    cfg_path = tmp_path / "mini_plot_pin.yaml"
+    cfg_data = {
+        "description": "Pin summary plotting to archived YAML",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {
+            "experiment_name": "plot_pin_exp",
+            "run_name_prefix": "mini_plot",
+            "tracking_uri": f"sqlite:///{(tmp_path / 'plot_mlflow.db').as_posix()}",
+        },
+        "runs": [
+            {"name": "cl_no_replay", "description": "Original Desc", "overrides": _mini_cl_overrides()},
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def _fake_plot(cp: Path, output_path: Path, **kwargs):
+        captured["config_path"] = cp
+        captured["description"] = yaml.safe_load(Path(cp).read_text(encoding="utf-8"))["runs"][0]["description"]
+
+    monkeypatch.setattr(rpc, "plot_from_config", _fake_plot)
+    monkeypatch.setattr(rpc, "_log_summary_run", lambda *_a, **_kw: None)
+
+    def _edit_caller_cfg(run_dir: Path, rm: dict) -> None:
+        edited = yaml.safe_load(yaml.safe_dump(cfg_data, sort_keys=False))
+        edited["runs"][0]["description"] = "Edited Mid-Run"
+        cfg_path.write_text(yaml.safe_dump(edited, sort_keys=False), encoding="utf-8")
+
+    run_from_config(cfg_path, output_dir=out_dir, resume=False, on_run_completed=_edit_caller_cfg)
+
+    assert captured["config_path"] == out_dir / "campaign_config.yaml"
+    assert captured["description"] == "Original Desc"

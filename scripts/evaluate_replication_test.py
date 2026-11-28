@@ -108,7 +108,10 @@ def _load_and_verify_run_artifacts(
         raise ValueError(
             f"Seed mismatch for {run_dir.name}: roster={expected_seed!r} vs manifest={manifest.get('seed')!r}"
         )
-    if expected_campaign_id is not None and str(manifest.get("campaign_id") or "").strip() != expected_campaign_id:
+    rm_campaign_id = str(manifest.get("campaign_id") or "").strip()
+    if not rm_campaign_id:
+        raise ValueError(f"Run manifest missing required campaign_id in {run_dir.name}")
+    if expected_campaign_id is not None and rm_campaign_id != expected_campaign_id:
         raise ValueError(
             f"Campaign ID mismatch for {run_dir.name}: expected {expected_campaign_id!r}, got {manifest.get('campaign_id')!r}"
         )
@@ -155,23 +158,56 @@ def _load_and_verify_run_artifacts(
             f"manifest={seed_int} vs checkpoint={ckpt_seed}"
         )
 
-    stored_widths = [int(w) for w in payload.get("hidden_sizes", [])]
-    manifest_widths = [int(w) for w in manifest.get("final_widths", [])]
-    if not stored_widths or (manifest_widths and stored_widths != manifest_widths):
+    raw_stored_widths = payload.get("hidden_sizes")
+    raw_manifest_widths = manifest.get("final_widths")
+    if not isinstance(raw_stored_widths, list) or not raw_stored_widths:
+        raise ValueError(f"Checkpoint missing required hidden_sizes in {run_dir.name}")
+    if not isinstance(raw_manifest_widths, list) or not raw_manifest_widths:
+        raise ValueError(f"Run manifest missing required final_widths in {run_dir.name}")
+    stored_widths = [
+        _parse_exact_int(w, field="hidden_sizes", context=f"{run_dir.name}/checkpoints/final.pt")
+        for w in raw_stored_widths
+    ]
+    manifest_widths = [
+        _parse_exact_int(w, field="final_widths", context=f"{run_dir.name}/run_manifest.json")
+        for w in raw_manifest_widths
+    ]
+    if any(w <= 0 for w in stored_widths) or stored_widths != manifest_widths:
         raise ValueError(
             f"Checkpoint hidden_sizes {stored_widths} do not match manifest final_widths {manifest_widths} in {run_dir.name}"
         )
-    expected_order = [int(c) for c in manifest.get("class_order", [])]
-    learned_classes = [int(c) for c in payload.get("learned", expected_order)]
-    if not learned_classes or (expected_order and learned_classes != expected_order):
+
+    raw_learned = payload.get("learned")
+    raw_order = manifest.get("class_order")
+    if not isinstance(raw_learned, list) or not raw_learned:
+        raise ValueError(f"Checkpoint missing required learned classes in {run_dir.name}")
+    if not isinstance(raw_order, list) or not raw_order:
+        raise ValueError(f"Run manifest missing required class_order in {run_dir.name}")
+    learned_classes = [
+        _parse_exact_int(c, field="learned", context=f"{run_dir.name}/checkpoints/final.pt")
+        for c in raw_learned
+    ]
+    expected_order = [
+        _parse_exact_int(c, field="class_order", context=f"{run_dir.name}/run_manifest.json")
+        for c in raw_order
+    ]
+    if learned_classes != expected_order:
         raise ValueError(
             f"Checkpoint learned classes {learned_classes} do not match expected class_order {expected_order} in {run_dir.name}"
         )
     return manifest, cfg, payload, stored_widths, learned_classes
 
 
-def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -> list[dict[str, Any]]:
-    manifest, cfg, payload, stored_widths, learned_classes = _load_and_verify_run_artifacts(run_dir)
+def evaluate_run_on_test(
+    run_dir: Path,
+    *,
+    device: torch.device | None = None,
+    _verified_artifacts: tuple[dict[str, Any], Any, dict[str, Any], list[int], list[int]] | None = None,
+) -> list[dict[str, Any]]:
+    if _verified_artifacts is not None:
+        manifest, cfg, payload, stored_widths, learned_classes = _verified_artifacts
+    else:
+        manifest, cfg, payload, stored_widths, learned_classes = _load_and_verify_run_artifacts(run_dir)
     restore_dataset_location(cfg.data)
     cfg.model.hidden_sizes = stored_widths
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -194,10 +230,14 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
                 f"recorded={rec_splits} vs live={live_splits}"
             )
 
-    expected_order = [int(c) for c in manifest.get("class_order", [])]
     top_level = len(stored_widths) - 1
     param_count = int(sum(p.numel() for p in model.parameters()))
-    if int(manifest.get("parameter_count", 0)) not in (0, param_count):
+    manifest_param_count = _parse_exact_int(
+        manifest.get("parameter_count"),
+        field="parameter_count",
+        context=f"{run_dir.name}/run_manifest.json",
+    )
+    if manifest_param_count <= 0 or manifest_param_count != param_count:
         raise ValueError(
             f"Parameter count mismatch in {run_dir.name}: model={param_count} vs manifest={manifest.get('parameter_count')}"
         )
@@ -441,7 +481,9 @@ def evaluate_campaign_test(
             f"Campaign {campaign_dir.name} lacks verifiable expected_run_ids or frozen config runs roster."
         )
 
-    preflight_dirs: list[Path] = []
+    preflight_items: list[
+        tuple[Path, tuple[dict[str, Any], Any, dict[str, Any], list[int], list[int]]]
+    ] = []
     for rm_entry in manifest_runs:
         run_id = str(rm_entry.get("run_id") or "").strip()
         entry_cond = str(rm_entry.get("condition") or "").strip()
@@ -456,17 +498,18 @@ def evaluate_campaign_test(
                 f"condition={rm_entry.get('condition')!r}, seed={rm_entry.get('seed')!r}"
             )
         run_dir = campaign_dir / run_id
-        _load_and_verify_run_artifacts(
+        verified = _load_and_verify_run_artifacts(
             run_dir,
             expected_condition=entry_cond,
             expected_seed=entry_seed,
             expected_campaign_id=expected_campaign_id,
         )
-        preflight_dirs.append(run_dir)
+        preflight_items.append((run_dir, verified))
 
     all_rows: list[dict[str, Any]] = []
-    for run_dir in preflight_dirs:
-        all_rows.extend(evaluate_run_on_test(run_dir))
+    while preflight_items:
+        run_dir, verified = preflight_items.pop(0)
+        all_rows.extend(evaluate_run_on_test(run_dir, _verified_artifacts=verified))
 
     if not all_rows:
         raise ValueError(f"No test evaluation rows produced for campaign {campaign_dir}")
