@@ -697,7 +697,17 @@ def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path)
             }
         )
 
-    def _row(run_id, depth, rnd, init_out, final_out, nodes, reason, unres):
+    def _row(
+        run_id,
+        depth,
+        rnd,
+        init_out,
+        final_out,
+        nodes,
+        reason,
+        unres,
+        budget_exh=None,
+    ):
         return {
             "run_id": run_id,
             "seed": 100,
@@ -718,7 +728,7 @@ def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path)
             "stability_updates": 1,
             "next_layer_updates": 0,
             "stop_reason": reason,
-            "budget_exhausted": unres,
+            "budget_exhausted": unres if budget_exh is None else budget_exh,
             "unresolved_outliers": unres,
         }
 
@@ -732,19 +742,21 @@ def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path)
         w.writerow(_row("ndl_intrinsic_seed_100", 1, 1, 30, 15, 1, "outlier_quota_reached", False))
         w.writerow(_row("ndl_intrinsic_seed_100", 1, 2, 15, 8, 1, "outlier_quota_reached", False))
 
-    # ndl_dataset_oracle has 1 unresolved loop; ndl_no_replay has 1 active quota-stop loop
+    # ndl_dataset_oracle has 1 budget-exhausted loop (depth 0) + 1 non-exhausted unresolved loop (depth 1)
     with (campaign / "ndl_dataset_oracle_seed_100" / "growth_trajectory.csv").open(
         "w", encoding="utf-8", newline=""
     ) as fh:
         w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
         w.writeheader()
-        w.writerow(_row("ndl_dataset_oracle_seed_100", 0, 1, 30, 20, 1, "class_cap_exhausted", True))
+        w.writerow(_row("ndl_dataset_oracle_seed_100", 0, 1, 30, 20, 1, "class_cap_exhausted", True, True))
+        w.writerow(_row("ndl_dataset_oracle_seed_100", 1, 1, 25, 18, 1, "quality_gate_failed", True, False))
     with (campaign / "ndl_no_replay_seed_100" / "growth_trajectory.csv").open(
         "w", encoding="utf-8", newline=""
     ) as fh:
         w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
         w.writeheader()
         w.writerow(_row("ndl_no_replay_seed_100", 0, 1, 25, 9, 1, "outlier_quota_reached", False))
+        w.writerow(_row("ndl_no_replay_seed_100", 1, 0, 4, 4, 0, "outlier_quota_reached", False))
 
     with (campaign / "final_test_metrics.csv").open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(final_rows[0]))
@@ -766,8 +778,37 @@ def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path)
     assert ir["active_quota_stop_fraction"] == pytest.approx(1.0)
     assert sec["verdict"] == "passed"
 
+    oracle = sec["by_condition"]["ndl_dataset_oracle"]
+    assert oracle["active_loops"] == 2
+    assert oracle["unresolved_exhausted_loops"] == 1
+    assert oracle["unresolved_other_loops"] == 1
+    assert oracle["active_quota_stop_fraction"] == pytest.approx(0.0)
+    assert oracle["verdict"] == "failed"
 
-def test_run_paper_config_resume_rejects_commit_and_config_mismatch(tmp_path: Path, patched_mnist):
+    # Missing depth row on a treatment run must fail rather than drop failed evidence
+    incomplete_csv = campaign / "ndl_dataset_oracle_seed_100" / "growth_trajectory.csv"
+    saved_csv = incomplete_csv.read_text(encoding="utf-8")
+    with incomplete_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_dataset_oracle_seed_100", 0, 1, 30, 20, 1, "class_cap_exhausted", True, True))
+    with pytest.raises(ValueError, match="Incomplete growth_trajectory.csv"):
+        analyze(campaign)
+    incomplete_csv.write_text(saved_csv, encoding="utf-8")
+
+    # Missing growth_trajectory.csv on primary condition must fail rather than substitute another condition
+    primary_csv = campaign / "ndl_intrinsic_seed_100" / "growth_trajectory.csv"
+    primary_saved = primary_csv.read_text(encoding="utf-8")
+    primary_csv.unlink()
+    with pytest.raises(ValueError, match="Missing growth_trajectory.csv"):
+        analyze(campaign)
+    primary_csv.write_text(primary_saved, encoding="utf-8")
+
+
+def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import scripts.run_paper_config as rpc
     import yaml
 
     out_dir = tmp_path / "resume_guard"
@@ -813,12 +854,33 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(tmp_path: Pa
         source_git={"git_commit": "commit_aaa", "git_dirty": False},
     )
 
+    with pytest.raises(ValueError, match="dirty git working tree"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_aaa", "git_dirty": True},
+        )
+
     with pytest.raises(ValueError, match="git commit changed"):
         run_from_config(
             cfg_path,
             output_dir=out_dir,
             resume=True,
             source_git={"git_commit": "commit_bbb", "git_dirty": False},
+        )
+
+    # Matching commit but edited training source must reject on source_sha256 mismatch
+    with pytest.raises(ValueError, match="training source hash changed"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={
+                "git_commit": "commit_aaa",
+                "git_dirty": False,
+                "source_sha256": "deadbeef" * 8,
+            },
         )
 
     # Matching campaign commit but stale run commit must also reject
@@ -838,7 +900,8 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(tmp_path: Pa
     cm["git_commit"] = "commit_aaa"
     cm_path.write_text(json.dumps(cm), encoding="utf-8")
     resolved = out_dir / "cl_no_replay_seed_100" / "resolved_config.yaml"
-    resolved.write_text(resolved.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+    orig_resolved = resolved.read_text(encoding="utf-8")
+    resolved.write_text(orig_resolved + "\n# tampered\n", encoding="utf-8")
     with pytest.raises(ValueError, match="resolved_config.yaml missing or SHA-256 mismatch"):
         run_from_config(
             cfg_path,
@@ -846,6 +909,40 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(tmp_path: Pa
             resume=True,
             source_git={"git_commit": "commit_aaa", "git_dirty": False},
         )
+
+    # Restore resolved_config.yaml, change an effective override in cfg_path AND update
+    # campaign_manifest config_sha256 -> caught by effective config equivalence check
+    from utils.replication_artifacts import sha256_file
+
+    resolved.write_text(orig_resolved, encoding="utf-8")
+    cfg_data_edited = yaml.safe_load(yaml.safe_dump(cfg_data, sort_keys=False))
+    cfg_data_edited["runs"][0]["overrides"].append("training.base_lr=0.002")
+    cfg_path.write_text(yaml.safe_dump(cfg_data_edited, sort_keys=False), encoding="utf-8")
+    cm["config_sha256"] = sha256_file(cfg_path)
+    cm_path.write_text(json.dumps(cm), encoding="utf-8")
+    with pytest.raises(ValueError, match="effective training configuration changed"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_aaa", "git_dirty": False},
+        )
+
+    # Restore original cfg_path and verify clean resume skips execution completely
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+    cm["config_sha256"] = sha256_file(cfg_path)
+    cm_path.write_text(json.dumps(cm), encoding="utf-8")
+    monkeypatch.setattr(
+        rpc,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not re-run")),
+    )
+    run_from_config(
+        cfg_path,
+        output_dir=out_dir,
+        resume=True,
+        source_git={"git_commit": "commit_aaa", "git_dirty": False},
+    )
 
 
 def test_diagnostic_ir_logging_preserves_training_rng(tmp_path: Path):
@@ -922,3 +1019,252 @@ def test_diagnostic_ir_logging_preserves_training_rng(tmp_path: Path):
     assert torch.equal(torch.rand(4), expected_torch)
     assert ir.generated_counts == {}
     assert ir.diagnostic_generated_counts[0] == 2
+
+
+def test_evaluate_run_on_test_rejects_modified_resolved_config(tmp_path: Path, patched_mnist):
+    import yaml
+
+    from scripts.evaluate_replication_test import evaluate_run_on_test
+
+    out_dir = tmp_path / "sealed_eval_guard"
+    cfg_path = tmp_path / "mini_eval.yaml"
+    cfg_data = {
+        "description": "Sealed evaluator resolved_config tamper check",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_eval"},
+        "runs": [
+            {
+                "name": "cl_no_replay",
+                "description": "Mini CL",
+                "overrides": [
+                    "data=mnist",
+                    "data.validation_fraction=0.25",
+                    "data.split_seed=20260819",
+                    "data.test_during_training=false",
+                    "experiment=mnist_incremental",
+                    "experiment.base_classes=[1,7]",
+                    "experiment.incremental_classes=[0]",
+                    "experiment.incremental_train_limit_per_class=4",
+                    "experiment.regime=cl",
+                    "replay.enabled=false",
+                    "training.pretrain_epochs=1",
+                    "training.incremental_epochs=1",
+                    "logging.mlflow.enabled=false",
+                ],
+            }
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+    run_from_config(cfg_path, output_dir=out_dir, resume=False)
+
+    run_dir = out_dir / "cl_no_replay_seed_100"
+    resolved_path = run_dir / "resolved_config.yaml"
+    resolved_cfg = OmegaConf.load(resolved_path)
+    resolved_cfg.model.activation = "tanh"
+    resolved_path.write_text(OmegaConf.to_yaml(resolved_cfg, resolve=True), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Resolved config SHA-256 mismatch"):
+        evaluate_run_on_test(run_dir)
+
+
+def test_threshold_refresh_preserves_training_rng_for_dataset_and_replay():
+    import random
+    import numpy as np
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from data.mnist_datamodule import _ListSampler
+    from models.ng_autoencoder import NGAutoEncoder
+    from scripts.run_experiments import _refresh_thresholds_for_learned_classes
+    from utils.dataset_replay import DatasetReplay
+    from utils.intrinsic_replay import IntrinsicReplay
+
+    class _DummyLogger:
+        def log_metrics(self, *args, **kwargs):
+            return None
+
+    class _DM:
+        def __init__(self, dataset):
+            self.dataset = dataset
+
+        def get_combined_dataset(self, classes, split="train"):
+            return self.dataset
+
+        def get_combined_dataloader(self, classes, split="train", shuffle=False):
+            return DataLoader(self.dataset, batch_size=3, shuffle=shuffle)
+
+    torch.manual_seed(7)
+    train_ds = TensorDataset(torch.rand(6, 4), torch.zeros(6, dtype=torch.long))
+    dm = _DM(train_ds)
+    ae = NGAutoEncoder(
+        input_dim=4,
+        hidden_sizes=[2],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    ir = IntrinsicReplay(ae.encoder, ae.decoder, device=torch.device("cpu"))
+    ir.fit(DataLoader(train_ds, batch_size=3))
+    dr = DatasetReplay(input_dim=4)
+    dr.fit(DataLoader(train_ds, batch_size=3))
+
+    def _baseline():
+        random.seed(1234)
+        np.random.seed(1234)
+        torch.manual_seed(1234)
+        sampler = _ListSampler(list(range(10)), shuffle=True)
+        return random.random(), float(np.random.rand()), torch.rand(4), list(iter(sampler))
+
+    exp_py, exp_np, exp_t, exp_perm = _baseline()
+    for source, rep in (("dataset", None), ("replay", ir), ("replay", dr)):
+        random.seed(1234)
+        np.random.seed(1234)
+        torch.manual_seed(1234)
+        cfg = OmegaConf.create(
+            {
+                "data": {"batch_size": 3, "num_workers": 0},
+                "training": {"device": "cpu"},
+                "experiment": {
+                    "threshold": {
+                        "percentile": 0.9,
+                        "margin": 0.0,
+                        "minimum": 0.0,
+                        "refresh_source": source,
+                        "refresh_samples_per_class": 4,
+                    }
+                },
+            }
+        )
+        vals = _refresh_thresholds_for_learned_classes(
+            ae, dm, cfg, learned=[0], logger=_DummyLogger(), replay=rep, before_class=1
+        )
+        assert len(vals) == 1
+        sampler = _ListSampler(list(range(10)), shuffle=True)
+        assert random.random() == exp_py
+        assert float(np.random.rand()) == exp_np
+        assert torch.equal(torch.rand(4), exp_t)
+        assert list(iter(sampler)) == exp_perm
+
+
+def test_dataset_replay_refresh_preserves_generated_counts_in_diagnostics(patched_mnist):
+    from scripts.run_experiments import run
+
+    cfg = _compose_cfg(
+        [
+            "data=mnist",
+            "data.batch_size=4",
+            "data.num_workers=0",
+            "data.validation_fraction=0.25",
+            "data.split_seed=20260819",
+            "data.test_during_training=false",
+            "experiment=mnist_incremental",
+            "experiment.base_classes=[1]",
+            "experiment.incremental_classes=[0,2]",
+            "experiment.incremental_train_limit_per_class=4",
+            "experiment.regime=cl_ir",
+            "replay.enabled=true",
+            "replay.mode=dataset",
+            "replay.reuse_previous_stats=false",
+            "training.pretrain_epochs=1",
+            "training.incremental_epochs=1",
+            "training.device=cpu",
+            "logging.mlflow.enabled=false",
+            "seed=13",
+        ]
+    )
+    res = run(cfg)
+    replay = res["replay"]
+    assert sum(replay.generated_counts.values()) > 0
+    step_final = [r for r in res["replay_diagnostics"] if int(r["step"]) == 3]
+    assert step_final
+    assert any(int(r["generated_count"]) > 0 for r in step_final)
+
+
+def test_run_from_config_resets_cuda_peak_memory_between_conditions(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import yaml
+
+    from scripts.run_gpu_router_campaign import _validation_metrics
+
+    out_dir = tmp_path / "cuda_peak_reset"
+    cfg_path = tmp_path / "mini_two_conds.yaml"
+    base_overrides = [
+        "data=mnist",
+        "data.validation_fraction=0.25",
+        "data.split_seed=20260819",
+        "data.test_during_training=false",
+        "experiment=mnist_incremental",
+        "experiment.base_classes=[1,7]",
+        "experiment.incremental_classes=[0]",
+        "experiment.incremental_train_limit_per_class=4",
+        "experiment.regime=cl",
+        "replay.enabled=false",
+        "training.pretrain_epochs=1",
+        "training.incremental_epochs=1",
+        "logging.mlflow.enabled=false",
+    ]
+    cfg_data = {
+        "description": "Two-condition CUDA peak reset test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_cuda"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": base_overrides},
+            {"name": "cl_no_replay_b", "description": "Cond B", "overrides": base_overrides},
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    reset_calls: list[tuple[int, ...]] = []
+    peak_seq = iter([1111, 2222])
+    current_peak = {"alloc": 0, "resv": 0}
+    cuda_flag = {"on": True}
+
+    def _fake_reset(*args):
+        reset_calls.append(tuple(int(a) for a in args))
+        val = next(peak_seq)
+        current_peak["alloc"] = val
+        current_peak["resv"] = val * 2
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_flag["on"])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *_args, **_kwargs: "MockGPU")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", _fake_reset)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *args, **kwargs: current_peak["alloc"])
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda *args, **kwargs: current_peak["resv"])
+
+    # Keep CPU training unaffected while reporting mocked CUDA peaks across conditions
+    import scripts.run_paper_config as rpc
+    from scripts.run_experiments import run as real_run
+
+    def _run_with_real_cpu(cfg):
+        cuda_flag["on"] = False
+        try:
+            return real_run(cfg)
+        finally:
+            cuda_flag["on"] = True
+
+    monkeypatch.setattr(rpc, "run", _run_with_real_cpu)
+    run_from_config(cfg_path, output_dir=out_dir, resume=False, device="cpu")
+
+    assert reset_calls == [(0,), (0,)]
+    m0 = json.loads((out_dir / "cl_no_replay_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
+    m1 = json.loads((out_dir / "cl_no_replay_b_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
+    assert m0["peak_cuda_allocated_bytes"] == 1111
+    assert m1["peak_cuda_allocated_bytes"] == 2222
+    assert m0["peak_process_rss_is_process_lifetime"] is True
+    assert m0["shared_process_condition_index"] == 0
+    assert m1["shared_process_condition_index"] == 1
+
+    rm0 = json.loads((out_dir / "cl_no_replay_seed_100" / "run_manifest.json").read_text(encoding="utf-8"))
+    val_metrics = _validation_metrics(out_dir / "cl_no_replay_seed_100", rm0)
+    final_step = val_metrics[len(rm0["class_order"])]
+    assert "resources/peak_process_rss_is_process_lifetime" not in final_step
+    assert "resources/shared_process_condition_index" not in final_step

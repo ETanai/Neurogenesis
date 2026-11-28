@@ -443,7 +443,7 @@ class NGAutoEncoder(nn.Module):
             weight_decay=float(getattr(self, "neurogenesis_weight_decay", 0.0)),
         )
 
-        def _pre_step(_optimizer, _args, _kwargs) -> None:
+        def _sync_grads_to_shadows() -> None:
             for weight, w_c0, w_c1, w_new, old_parts in slice_bindings:
                 grad = weight.grad
                 if w_new is not None:
@@ -451,16 +451,16 @@ class NGAutoEncoder(nn.Module):
                 for s0, s1, w_old in old_parts:
                     w_old.grad = None if grad is None else grad[:, s0:s1].detach().clone()
 
-        def _post_step(_optimizer, _args, _kwargs) -> None:
+        def _copy_shadows_to_weights() -> None:
             with torch.no_grad():
                 for weight, w_c0, w_c1, w_new, old_parts in slice_bindings:
                     if w_new is not None:
                         weight[:, w_c0:w_c1].copy_(w_new.detach())
                     for s0, s1, w_old in old_parts:
                         weight[:, s0:s1].copy_(w_old.detach())
-                    weight.grad = None
 
         orig_zero_grad = opt.zero_grad
+        orig_step = opt.step
 
         def _zero_grad(set_to_none: bool = True) -> None:
             orig_zero_grad(set_to_none=set_to_none)
@@ -471,9 +471,22 @@ class NGAutoEncoder(nn.Module):
                     else:
                         weight.grad.zero_()
 
+        def _step(closure=None):
+            if closure is not None:
+                def _wrapped_closure():
+                    loss = closure()
+                    _sync_grads_to_shadows()
+                    return loss
+
+                result = orig_step(_wrapped_closure)
+            else:
+                _sync_grads_to_shadows()
+                result = orig_step()
+            _copy_shadows_to_weights()
+            return result
+
         opt.zero_grad = _zero_grad  # type: ignore[method-assign]
-        opt.register_step_pre_hook(_pre_step)
-        opt.register_step_post_hook(_post_step)
+        opt.step = _step  # type: ignore[method-assign]
         return opt
 
     def _optim_stability(

@@ -16,6 +16,7 @@ PAIRS = (
     ("ndl_intrinsic", "cl_intrinsic"),
     ("ndl_no_replay", "cl_no_replay"),
 )
+TREATMENT_CONDITIONS = {treatment for treatment, _ in PAIRS}
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
@@ -90,7 +91,10 @@ def _paired_estimate(rows: list[dict], claim: dict) -> dict:
 
 
 def _organic_growth_summary(
-    campaign: Path, manifest: dict, registry: dict
+    campaign: Path,
+    manifest: dict,
+    registry: dict,
+    run_records: dict[str, dict] | None = None,
 ) -> tuple[list[dict], dict]:
     """Classify each unique (run_id, class_id, depth) loop separately from no-demand skips."""
     secondary_claims = registry.get("secondary_mnist_claims") or []
@@ -99,30 +103,71 @@ def _organic_growth_summary(
         {},
     )
     min_required = float(organic_claim.get("min_active_quota_stop_fraction", 0.80))
+    primary_cond = str(
+        (registry.get("primary_mnist_claim") or {}).get("treatment_condition", "ndl_intrinsic")
+    )
 
     grouped_by_cond: dict[str, dict[tuple[str, int, int], list[dict[str, str]]]] = {}
-    seed_by_run: dict[str, int] = {}
     for entry in manifest.get("runs", []):
         if entry.get("status") != "completed":
             continue
         run_id = str(entry["run_id"])
         condition = str(entry["condition"])
-        seed_by_run[run_id] = int(entry["seed"])
+        if condition not in TREATMENT_CONDITIONS and not condition.startswith("ndl_"):
+            continue
+        if run_records is not None and run_id in run_records:
+            record = run_records[run_id]
+        else:
+            record = json.loads((campaign / run_id / "run_manifest.json").read_text(encoding="utf-8"))
+        base_set = {int(c) for c in record.get("base_classes", [])}
+        if record.get("incremental_classes"):
+            inc_classes = [int(c) for c in record["incremental_classes"]]
+        else:
+            inc_classes = [
+                int(c) for c in record.get("class_order", []) if int(c) not in base_set
+            ]
+        n_depths = len(record.get("final_widths", []))
+        expected_keys = {(run_id, cls, depth) for cls in inc_classes for depth in range(n_depths)}
+        if not expected_keys:
+            continue
+
         growth_file = campaign / run_id / "growth_trajectory.csv"
         if not growth_file.is_file():
-            continue
+            raise ValueError(f"Missing growth_trajectory.csv for completed treatment run {run_id}")
         rows = _read_csv(growth_file)
         if not rows:
-            continue
-        cond_groups = grouped_by_cond.setdefault(condition, {})
+            raise ValueError(f"Empty growth_trajectory.csv for completed treatment run {run_id}")
+
+        run_groups: dict[tuple[str, int, int], list[dict[str, str]]] = {}
         for row in rows:
+            row_run_id = str(row.get("run_id") or run_id)
+            if row_run_id != run_id:
+                raise ValueError(
+                    f"Mismatched run_id {row_run_id!r} inside {growth_file} (expected {run_id!r})"
+                )
             key = (run_id, int(row["class_id"]), int(row["depth"]))
-            cond_groups.setdefault(key, []).append(row)
+            run_groups.setdefault(key, []).append(row)
+
+        missing_keys = expected_keys - set(run_groups)
+        if missing_keys:
+            raise ValueError(
+                f"Incomplete growth_trajectory.csv for {run_id}: missing {len(missing_keys)} "
+                f"(class_id, depth) loops, e.g. {sorted(missing_keys)[:5]}"
+            )
+        extra_keys = set(run_groups) - expected_keys
+        if extra_keys:
+            raise ValueError(
+                f"Unexpected growth_trajectory.csv entries for {run_id}: {sorted(extra_keys)[:5]}"
+            )
+
+        cond_groups = grouped_by_cond.setdefault(condition, {})
+        for key, loop_rows in run_groups.items():
+            cond_groups[key] = loop_rows
 
     if not grouped_by_cond:
         return [], {
             "min_active_quota_stop_fraction": min_required,
-            "primary_condition": None,
+            "primary_condition": primary_cond,
             "verdict": "not_evaluated",
             "by_condition": {},
         }
@@ -140,14 +185,17 @@ def _organic_growth_summary(
             initial_outliers = int(first["initial_outliers"])
             allowed_outliers = int(last["allowed_outliers"] or first["allowed_outliers"])
             nodes_accepted = sum(int(r["nodes_accepted"]) for r in ordered)
-            unresolved = str(last["unresolved_outliers"]).strip().lower() == "true"
+            unresolved = str(last.get("unresolved_outliers", "")).strip().lower() == "true"
+            budget_exhausted = str(last.get("budget_exhausted", "")).strip().lower() == "true"
             had_demand = (initial_outliers > allowed_outliers) or (nodes_accepted > 0)
             if not had_demand:
                 outcome = "no_demand"
             elif not unresolved:
                 outcome = "active_quota_stop"
-            else:
+            elif budget_exhausted:
                 outcome = "unresolved_exhausted"
+            else:
+                outcome = "unresolved_other"
             loop_records.append({"had_demand": had_demand, "outcome": outcome})
             class_key = (run_id, class_id)
             class_demand[class_key] = class_demand.get(class_key, False) or had_demand
@@ -160,6 +208,9 @@ def _organic_growth_summary(
         )
         unresolved_exhausted_loops = sum(
             1 for r in loop_records if r["outcome"] == "unresolved_exhausted"
+        )
+        unresolved_other_loops = sum(
+            1 for r in loop_records if r["outcome"] == "unresolved_other"
         )
         overall_quota_stop_loops = no_demand_loops + active_quota_stop_loops
         active_frac = (
@@ -186,6 +237,7 @@ def _organic_growth_summary(
             "active_loops": active_loops,
             "active_quota_stop_loops": active_quota_stop_loops,
             "unresolved_exhausted_loops": unresolved_exhausted_loops,
+            "unresolved_other_loops": unresolved_other_loops,
             "active_quota_stop_fraction": active_frac,
             "overall_quota_stop_fraction": overall_frac,
             "active_class_coverage": active_class_cov,
@@ -195,7 +247,10 @@ def _organic_growth_summary(
         summary_rows.append(row_summary)
         by_condition[condition] = row_summary
 
-    primary_cond = "ndl_intrinsic" if "ndl_intrinsic" in by_condition else next(iter(by_condition))
+    if primary_cond not in by_condition:
+        raise ValueError(
+            f"Missing organic growth summary for primary treatment condition {primary_cond!r}"
+        )
     return summary_rows, {
         "min_active_quota_stop_fraction": min_required,
         "primary_condition": primary_cond,
@@ -213,9 +268,11 @@ def analyze(campaign: Path) -> dict:
     if len(test_rows) != len(manifest["runs"]) or manifest["counts"]["failed"]:
         raise ValueError("Campaign and sealed test run counts do not agree")
     runs = {}
+    run_records: dict[str, dict] = {}
     for entry in manifest["runs"]:
         run_dir = campaign / entry["run_id"]
         record = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+        run_records[entry["run_id"]] = record
         row = test_rows[entry["run_id"]]
         per_class = [
             float(item["macro_mse"]) for item in rows
@@ -277,7 +334,9 @@ def analyze(campaign: Path) -> dict:
             and primary["ci95_lower"] > primary["materiality_delta"]
         ):
             verdict = "contradicted"
-    organic_rows, organic_summary = _organic_growth_summary(campaign, manifest, registry)
+    organic_rows, organic_summary = _organic_growth_summary(
+        campaign, manifest, registry, run_records=run_records
+    )
     result = {
         "claim": claim["id"],
         "verdict": verdict,

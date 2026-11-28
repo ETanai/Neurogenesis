@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import copy
 import datetime as _dt
+import gc
 import io
 import json
 import random
@@ -14,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+import torch
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf, open_dict
@@ -27,10 +30,18 @@ if str(SRC_ROOT) not in sys.path:
 
 from models.ng_autoencoder import NGAutoEncoder
 from scripts.plot_paper_results import plot_figure4_panels, plot_from_config
-from scripts.run_experiments import _resolve_regime, run
+from scripts.run_experiments import (
+    _apply_control_model_overrides,
+    _apply_experiment_model_overrides,
+    _resolve_regime,
+    run,
+)
 from utils.replication_artifacts import (
+    _current_process_rss_bytes,
     git_info,
+    reset_cuda_peak_memory,
     sha256_file,
+    training_source_sha256,
     update_campaign_manifest,
     write_run_artifacts,
 )
@@ -337,6 +348,21 @@ def _archive_prior_attempt(run_dir: Path) -> int:
     return (max(existing_nums) + 1) if existing_nums else 1
 
 
+def _canonical_effective_config(cfg: Any) -> dict[str, Any]:
+    """Return a resolved config dict stripped only of non-training runtime metadata."""
+    container = OmegaConf.to_container(cfg, resolve=True) if not isinstance(cfg, dict) else cfg
+    payload = copy.deepcopy(dict(container)) if isinstance(container, Mapping) else {}
+    payload.pop("logging", None)
+    training = payload.get("training")
+    if isinstance(training, dict):
+        training.pop("checkpoint_dir", None)
+    data = payload.get("data")
+    if isinstance(data, dict):
+        data.pop("data_dir", None)
+        data.pop("download_root", None)
+    return payload
+
+
 def run_from_config(
     config_path: Path,
     *,
@@ -379,6 +405,10 @@ def run_from_config(
     allow_unresolved_record = bool(data.get("allow_unresolved_record", evidence_tier == "smoke"))
     current_git = dict(source_git) if source_git is not None else git_info(REPO_ROOT)
     current_commit = str(current_git.get("git_commit", "unknown") or "unknown")
+    current_source_sha = str(
+        current_git.get("source_sha256") or training_source_sha256(REPO_ROOT)
+    )
+    current_git["source_sha256"] = current_source_sha
 
     claims_rel = data.get("claims_file")
     claims_src = (REPO_ROOT / str(claims_rel)).resolve() if claims_rel else None
@@ -388,6 +418,14 @@ def run_from_config(
     if resume and campaign_manifest_path.is_file():
         existing_campaign = OmegaConf.to_container(OmegaConf.load(campaign_manifest_path), resolve=True)
         if isinstance(existing_campaign, dict):
+            if bool(current_git.get("git_dirty", False)) or bool(
+                existing_campaign.get("git_dirty", False)
+            ):
+                raise ValueError(
+                    f"Cannot resume campaign in {summary_root}: dirty git working tree detected "
+                    f"(current_dirty={bool(current_git.get('git_dirty', False))}, "
+                    f"cached_dirty={bool(existing_campaign.get('git_dirty', False))})."
+                )
             old_hash = existing_campaign.get("config_sha256")
             cur_hash = sha256_file(config_path)
             if old_hash and cur_hash and old_hash != cur_hash:
@@ -406,6 +444,12 @@ def run_from_config(
                     f"Cannot resume campaign in {summary_root}: git commit changed "
                     f"({old_commit} != {current_commit})."
                 )
+            old_source_sha = existing_campaign.get("source_sha256")
+            if old_source_sha and old_source_sha != current_source_sha:
+                raise ValueError(
+                    f"Cannot resume campaign in {summary_root}: training source hash changed "
+                    f"({old_source_sha} != {current_source_sha})."
+                )
             if claims_src and claims_src.is_file() and archived_claims.is_file():
                 if sha256_file(claims_src) != sha256_file(archived_claims):
                     raise ValueError(
@@ -416,6 +460,7 @@ def run_from_config(
         shutil.copy2(claims_src, archived_claims)
 
     run_manifests: list[dict[str, Any]] = []
+    process_run_index = 0
 
     for rep_idx in range(repetitions):
         seed_value = seeds[rep_idx]
@@ -430,41 +475,6 @@ def run_from_config(
             run_id = f"{run_name}_seed_{seed_value}"
             run_dir = summary_root / run_id
             run_manifest_file = run_dir / "run_manifest.json"
-
-            if resume and run_manifest_file.is_file():
-                cached_rm = OmegaConf.to_container(OmegaConf.load(run_manifest_file), resolve=True)
-                if isinstance(cached_rm, dict) and cached_rm.get("status") == "completed":
-                    cached_commit = str(cached_rm.get("git_commit", "") or "")
-                    if (
-                        cached_commit
-                        and current_commit != "unknown"
-                        and cached_commit != "unknown"
-                        and cached_commit != current_commit
-                    ):
-                        raise ValueError(
-                            f"Cannot resume {run_id}: cached git_commit {cached_commit} "
-                            f"does not match current commit {current_commit}."
-                        )
-                    resolved_cfg_file = run_dir / "resolved_config.yaml"
-                    rec_cfg_sha = cached_rm.get("config_sha256")
-                    if (
-                        not resolved_cfg_file.is_file()
-                        or not rec_cfg_sha
-                        or sha256_file(resolved_cfg_file) != rec_cfg_sha
-                    ):
-                        raise ValueError(
-                            f"Cannot resume {run_id}: cached resolved_config.yaml missing or SHA-256 mismatch."
-                        )
-                    final_ckpt = run_dir / "checkpoints" / "final.pt"
-                    rec_ckpt_sha = ((cached_rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
-                    if not final_ckpt.is_file() or not rec_ckpt_sha or sha256_file(final_ckpt) != rec_ckpt_sha:
-                        raise ValueError(
-                            f"Cannot resume {run_id}: cached final.pt missing or SHA-256 mismatch."
-                        )
-                    completed_sizes[run_name] = [int(w) for w in cached_rm.get("final_widths", [])]
-                    completed_manifests[run_name] = cached_rm
-                    run_manifests.append(cached_rm)
-                    continue
 
             overrides: list[str] = list(run_spec.get("overrides", []))
             if not overrides:
@@ -506,6 +516,63 @@ def run_from_config(
                 cfg.logging.mlflow.tracking_uri = resolved_tracking_uri
                 if not cfg.training.get("checkpoint_dir"):
                     cfg.training.checkpoint_dir = str((run_dir / "checkpoints").resolve())
+            _apply_experiment_model_overrides(cfg)
+            _apply_control_model_overrides(cfg)
+
+            if resume and run_manifest_file.is_file():
+                cached_rm = OmegaConf.to_container(OmegaConf.load(run_manifest_file), resolve=True)
+                if isinstance(cached_rm, dict) and cached_rm.get("status") == "completed":
+                    if bool(current_git.get("git_dirty", False)) or bool(
+                        cached_rm.get("git_dirty", False)
+                    ):
+                        raise ValueError(
+                            f"Cannot resume {run_id}: dirty git working tree detected "
+                            f"(current_dirty={bool(current_git.get('git_dirty', False))}, "
+                            f"cached_dirty={bool(cached_rm.get('git_dirty', False))})."
+                        )
+                    cached_commit = str(cached_rm.get("git_commit", "") or "")
+                    if (
+                        cached_commit
+                        and current_commit != "unknown"
+                        and cached_commit != "unknown"
+                        and cached_commit != current_commit
+                    ):
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached git_commit {cached_commit} "
+                            f"does not match current commit {current_commit}."
+                        )
+                    cached_source_sha = cached_rm.get("source_sha256")
+                    if cached_source_sha and cached_source_sha != current_source_sha:
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached source_sha256 {cached_source_sha} "
+                            f"does not match current training source {current_source_sha}."
+                        )
+                    resolved_cfg_file = run_dir / "resolved_config.yaml"
+                    rec_cfg_sha = cached_rm.get("config_sha256")
+                    if (
+                        not resolved_cfg_file.is_file()
+                        or not rec_cfg_sha
+                        or sha256_file(resolved_cfg_file) != rec_cfg_sha
+                    ):
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached resolved_config.yaml missing or SHA-256 mismatch."
+                        )
+                    cached_cfg = OmegaConf.load(resolved_cfg_file)
+                    if _canonical_effective_config(cached_cfg) != _canonical_effective_config(cfg):
+                        raise ValueError(
+                            f"Cannot resume {run_id}: effective training configuration changed "
+                            "compared to cached resolved_config.yaml."
+                        )
+                    final_ckpt = run_dir / "checkpoints" / "final.pt"
+                    rec_ckpt_sha = ((cached_rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
+                    if not final_ckpt.is_file() or not rec_ckpt_sha or sha256_file(final_ckpt) != rec_ckpt_sha:
+                        raise ValueError(
+                            f"Cannot resume {run_id}: cached final.pt missing or SHA-256 mismatch."
+                        )
+                    completed_sizes[run_name] = [int(w) for w in cached_rm.get("final_widths", [])]
+                    completed_manifests[run_name] = cached_rm
+                    run_manifests.append(cached_rm)
+                    continue
 
             print(
                 "\n=== Running {cfg_name}: {desc} | repeat {cur}/{total} | seed={seed} ===".format(
@@ -536,9 +603,13 @@ def run_from_config(
                 + "\n",
                 encoding="utf-8",
             )
-            t0 = time.perf_counter()
             out_buf = io.StringIO()
             err_buf = io.StringIO()
+            cond_index = process_run_index
+            process_run_index += 1
+            rss_start: int | None = None
+            t0 = time.perf_counter()
+            result = None
             try:
                 _validate_paper_run(
                     cfg,
@@ -546,19 +617,16 @@ def run_from_config(
                     allow_unresolved_record=allow_unresolved_record,
                 )
                 if control_size_from and str(control_size_from) in completed_manifests:
-                    from scripts.run_experiments import (
-                        _apply_control_model_overrides,
-                        _apply_experiment_model_overrides,
-                    )
-
-                    _apply_experiment_model_overrides(cfg)
-                    _apply_control_model_overrides(cfg)
                     assert_paired_capacity_parity(
                         cl_cfg=cfg,
                         source_manifest=completed_manifests[str(control_size_from)],
                         run_name=run_name,
                     )
 
+                gc.collect()
+                reset_cuda_peak_memory()
+                rss_start = _current_process_rss_bytes()
+                t0 = time.perf_counter()
                 with _capture_stdio() as (out_buf, err_buf):
                     result = run(cfg)
                 if control_size_from and str(control_size_from) in completed_manifests:
@@ -588,7 +656,9 @@ def run_from_config(
                     evidence_tier=evidence_tier,
                     stdout_text=out_buf.getvalue(),
                     stderr_text=err_buf.getvalue(),
-                    source_git=source_git,
+                    source_git=current_git,
+                    rss_start_bytes=rss_start,
+                    shared_process_condition_index=cond_index,
                 )
                 run_manifests.append(rm)
                 update_campaign_manifest(
@@ -596,7 +666,7 @@ def run_from_config(
                     campaign_id=campaign_id,
                     config_path=config_path,
                     run_manifests=run_manifests,
-                    source_git=source_git,
+                    source_git=current_git,
                 )
                 completed_sizes[run_name] = [int(size) for size in result["model"].hidden_sizes]
                 completed_manifests[run_name] = rm
@@ -621,7 +691,9 @@ def run_from_config(
                     evidence_tier=evidence_tier,
                     stdout_text=out_buf.getvalue(),
                     stderr_text=err_buf.getvalue(),
-                    source_git=source_git,
+                    source_git=current_git,
+                    rss_start_bytes=rss_start,
+                    shared_process_condition_index=cond_index,
                 )
                 run_manifests.append(rm)
                 update_campaign_manifest(
@@ -629,9 +701,14 @@ def run_from_config(
                     campaign_id=campaign_id,
                     config_path=config_path,
                     run_manifests=run_manifests,
-                    source_git=source_git,
+                    source_git=current_git,
                 )
                 raise
+            finally:
+                result = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             if on_run_completed is not None:
                 on_run_completed(run_dir, rm)
 

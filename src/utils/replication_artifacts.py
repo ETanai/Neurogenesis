@@ -151,6 +151,75 @@ def git_info(repo_root: Path | None = None) -> dict[str, Any]:
     return {"git_commit": commit, "git_dirty": dirty}
 
 
+_TRACKED_SOURCE_SCRIPTS = (
+    "scripts/run_experiments.py",
+    "scripts/run_paper_config.py",
+    "scripts/evaluate_replication_test.py",
+    "scripts/analyze_replication_campaign.py",
+    "scripts/run_gpu_router_campaign.py",
+)
+
+
+def training_source_sha256(repo_root: Path | None = None) -> str:
+    """Compute a deterministic SHA-256 digest over training modules, configs, and runners."""
+    root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    files: list[Path] = []
+    src_dir = root / "src"
+    if src_dir.is_dir():
+        files.extend(sorted(p for p in src_dir.rglob("*.py") if p.is_file()))
+    config_dir = root / "config"
+    if config_dir.is_dir():
+        files.extend(sorted(p for p in config_dir.rglob("*.yaml") if p.is_file()))
+    for rel in _TRACKED_SOURCE_SCRIPTS:
+        candidate = root / rel
+        if candidate.is_file():
+            files.append(candidate)
+
+    h = hashlib.sha256()
+    seen: set[Path] = set()
+    for path in sorted(files, key=lambda p: p.relative_to(root).as_posix()):
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        rel_posix = path.relative_to(root).as_posix()
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b"\0")
+        with resolved.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _current_process_rss_bytes() -> int | None:
+    """Read current Linux resident set size (VmRSS) from /proc/self/status in bytes."""
+    status_path = Path("/proc/self/status")
+    try:
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) * 1024
+    except OSError:
+        return None
+    return None
+
+
+def reset_cuda_peak_memory() -> None:
+    """Flush idle cache and reset CUDA peak memory counters before a condition run."""
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    count = int(torch.cuda.device_count())
+    if count > 0:
+        for idx in range(count):
+            torch.cuda.reset_peak_memory_stats(idx)
+    else:
+        torch.cuda.reset_peak_memory_stats()
+
+
 def restore_dataset_location(data_cfg: DictConfig) -> None:
     """Repoint an archived config to the dataset cache on the current machine."""
     env_var = {"mnist": "MNIST_DATA_DIR", "sd19": "SD19_DATA_DIR"}.get(data_cfg.name)
@@ -831,6 +900,8 @@ def write_run_artifacts(
     stdout_text: str = "",
     stderr_text: str = "",
     source_git: Mapping[str, Any] | None = None,
+    rss_start_bytes: int | None = None,
+    shared_process_condition_index: int | None = None,
 ) -> dict[str, Any]:
     """Write all P0 required per-run artifact files into ``run_dir``."""
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -844,6 +915,8 @@ def write_run_artifacts(
 
     env_info = collect_environment_info()
     git = git_info() if source_git is None else dict(source_git)
+    source_sha = str(git.get("source_sha256") or training_source_sha256())
+    git.setdefault("source_sha256", source_sha)
     _write_json(run_dir / "environment.json", {**env_info, **git})
 
     (run_dir / "stdout.log").write_text(stdout_text, encoding="utf-8")
@@ -911,6 +984,18 @@ def write_run_artifacts(
 
     training_stats = dict((result or {}).get("training_stats") or {})
     cuda_avail = torch.cuda.is_available()
+    dev_req = str(cfg.training.get("device", "auto") or "auto").strip().lower()
+    if cuda_avail and dev_req.startswith("cuda"):
+        cuda_dev = torch.device(dev_req)
+        peak_cuda_allocated = int(torch.cuda.max_memory_allocated(cuda_dev))
+        peak_cuda_reserved = int(torch.cuda.max_memory_reserved(cuda_dev))
+    elif cuda_avail:
+        peak_cuda_allocated = int(torch.cuda.max_memory_allocated())
+        peak_cuda_reserved = int(torch.cuda.max_memory_reserved())
+    else:
+        peak_cuda_allocated = None
+        peak_cuda_reserved = None
+    rss_end = _current_process_rss_bytes()
     resource_metrics = {
         "run_id": run_id,
         "condition": condition,
@@ -935,9 +1020,18 @@ def write_run_artifacts(
         "neurogenesis_parameter_updates": int(training_stats.get("neurogenesis_parameter_updates", 0)),
         "incremental_parameter_updates": int(training_stats.get("incremental_parameter_updates", 0)),
         "total_parameter_updates": int(training_stats.get("total_parameter_updates", 0)),
-        "peak_cuda_allocated_bytes": int(torch.cuda.max_memory_allocated()) if cuda_avail else None,
-        "peak_cuda_reserved_bytes": int(torch.cuda.max_memory_reserved()) if cuda_avail else None,
+        "peak_cuda_allocated_bytes": peak_cuda_allocated,
+        "peak_cuda_reserved_bytes": peak_cuda_reserved,
         "peak_process_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024,
+        "rss_start_bytes": rss_start_bytes,
+        "rss_end_bytes": rss_end,
+        "rss_delta_bytes": (
+            int(rss_end - rss_start_bytes)
+            if (rss_start_bytes is not None and rss_end is not None)
+            else None
+        ),
+        "peak_process_rss_is_process_lifetime": True,
+        "shared_process_condition_index": shared_process_condition_index,
     }
     _write_json(run_dir / "resource_metrics.json", resource_metrics)
 
@@ -984,6 +1078,7 @@ def write_run_artifacts(
         "elapsed_seconds": float(elapsed_seconds),
         "git_commit": git["git_commit"],
         "git_dirty": git["git_dirty"],
+        "source_sha256": source_sha,
         "resolved_config_path": config_path.name,
         "config_sha256": config_sha,
         "environment": env_info,
@@ -1022,13 +1117,15 @@ def update_campaign_manifest(
         st = str(rm.get("status", ""))
         if st in counts:
             counts[st] += 1
+    git_payload = dict(git_info() if source_git is None else source_git)
+    git_payload.setdefault("source_sha256", training_source_sha256())
     payload = {
         "schema_version": 1,
         "campaign_id": campaign_id,
         "config_path": _run_relative_path(config_path, campaign_dir),
         "config_sha256": sha256_file(config_path),
         "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-        **(git_info() if source_git is None else source_git),
+        **git_payload,
         "counts": counts,
         "runs": [
             {

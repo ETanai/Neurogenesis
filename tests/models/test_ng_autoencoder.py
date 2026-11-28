@@ -512,5 +512,149 @@ def test_plasticity_new_decoder_lr_mode_full_lr_splits_decoder_columns():
     assert {group["lr"] for group in explicit_stab.param_groups} == {1e-4}
 
 
+def test_plasticity_split_decoder_matches_reference_adamw_and_supports_closure():
+    torch.manual_seed(23)
+    lr = 1e-2
+    ratio = 0.05
+    wd = 0.05
+    batches = [torch.rand(4, 6) for _ in range(4)]
+
+    # 1) Multi-step numerical parity against an independent 2-group AdamW reference (old_in > 0)
+    ae = NGAutoEncoder(
+        input_dim=6,
+        hidden_sizes=[4],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    ae.plasticity_decoder_lr_ratio = ratio
+    ae.plasticity_new_decoder_lr_mode = "full_lr"
+    ae.neurogenesis_weight_decay = wd
+    ae.add_new_nodes(0, 2)
+
+    enc = ae._encoder_layer(0)
+    dec = ae._decoder_layer(0)
+    ref_enc_w = torch.nn.Parameter(enc.weight_plastic.detach().clone())
+    ref_enc_b = torch.nn.Parameter(enc.bias_plastic.detach().clone())
+    ref_dec_old = torch.nn.Parameter(dec.weight_mature[:, :4].detach().clone())
+    ref_dec_new = torch.nn.Parameter(dec.weight_mature[:, 4:].detach().clone())
+    ref_dec_b = torch.nn.Parameter(dec.bias_mature.detach().clone())
+
+    opt = ae._optim_plasticity(level=0, lr=lr)
+    ref_opt = torch.optim.AdamW(
+        [
+            {"params": [ref_enc_w, ref_enc_b, ref_dec_new], "lr": lr},
+            {"params": [ref_dec_old, ref_dec_b], "lr": lr * ratio},
+        ],
+        weight_decay=wd,
+    )
+
+    for x in batches:
+        opt.zero_grad()
+        loss = ae.reconstruction_error(ae.forward_partial(x, 0), x).mean()
+        loss.backward()
+        opt.step()
+
+        ref_opt.zero_grad()
+        z_m = torch.nn.functional.linear(x, enc.weight_mature.detach(), enc.bias_mature.detach())
+        z_p = torch.nn.functional.linear(x, ref_enc_w, ref_enc_b)
+        z = torch.cat([z_m, z_p], dim=1)
+        recon = torch.sigmoid(torch.nn.functional.linear(z, torch.cat([ref_dec_old, ref_dec_new], dim=1), ref_dec_b))
+        ref_loss = ((recon - x) ** 2).mean()
+        ref_loss.backward()
+        ref_opt.step()
+
+    torch.testing.assert_close(dec.weight_mature, torch.cat([ref_dec_old, ref_dec_new], dim=1))
+    torch.testing.assert_close(dec.bias_mature, ref_dec_b)
+    torch.testing.assert_close(enc.weight_plastic, ref_enc_w)
+
+    # 2) Closure path (opt.zero_grad + loss.backward inside closure) and repeated step() without zero_grad()
+    ae_closure = NGAutoEncoder(
+        input_dim=6,
+        hidden_sizes=[4],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    ae_closure.plasticity_decoder_lr_ratio = ratio
+    ae_closure.plasticity_new_decoder_lr_mode = "full_lr"
+    ae_closure.neurogenesis_weight_decay = wd
+    ae_closure.add_new_nodes(0, 2)
+
+    enc_c = ae_closure._encoder_layer(0)
+    dec_c = ae_closure._decoder_layer(0)
+    ref2_enc_w = torch.nn.Parameter(enc_c.weight_plastic.detach().clone())
+    ref2_enc_b = torch.nn.Parameter(enc_c.bias_plastic.detach().clone())
+    ref2_dec_old = torch.nn.Parameter(dec_c.weight_mature[:, :4].detach().clone())
+    ref2_dec_new = torch.nn.Parameter(dec_c.weight_mature[:, 4:].detach().clone())
+    ref2_dec_b = torch.nn.Parameter(dec_c.bias_mature.detach().clone())
+
+    opt_c = ae_closure._optim_plasticity(level=0, lr=lr)
+    ref2_opt = torch.optim.AdamW(
+        [
+            {"params": [ref2_enc_w, ref2_enc_b, ref2_dec_new], "lr": lr},
+            {"params": [ref2_dec_old, ref2_dec_b], "lr": lr * ratio},
+        ],
+        weight_decay=wd,
+    )
+
+    x0 = batches[0]
+
+    def _closure():
+        opt_c.zero_grad()
+        loss = ae_closure.reconstruction_error(ae_closure.forward_partial(x0, 0), x0).mean()
+        loss.backward()
+        return loss
+
+    def _ref_closure():
+        ref2_opt.zero_grad()
+        z_m = torch.nn.functional.linear(x0, enc_c.weight_mature.detach(), enc_c.bias_mature.detach())
+        z_p = torch.nn.functional.linear(x0, ref2_enc_w, ref2_enc_b)
+        z = torch.cat([z_m, z_p], dim=1)
+        recon = torch.sigmoid(
+            torch.nn.functional.linear(z, torch.cat([ref2_dec_old, ref2_dec_new], dim=1), ref2_dec_b)
+        )
+        loss = ((recon - x0) ** 2).mean()
+        loss.backward()
+        return loss
+
+    before_w = dec_c.weight_mature.detach().clone()
+    before_b = dec_c.bias_mature.detach().clone()
+    opt_c.step(_closure)
+    ref2_opt.step(_ref_closure)
+    assert not torch.allclose(dec_c.weight_mature, before_w)
+    assert not torch.allclose(dec_c.bias_mature, before_b)
+    assert dec_c.weight_mature.grad is not None
+    torch.testing.assert_close(dec_c.weight_mature, torch.cat([ref2_dec_old, ref2_dec_new], dim=1))
+    torch.testing.assert_close(dec_c.bias_mature, ref2_dec_b)
+
+    # Calling step() again without zero_grad() must preserve gradients identically to AdamW
+    opt_c.step()
+    ref2_opt.step()
+    torch.testing.assert_close(dec_c.weight_mature, torch.cat([ref2_dec_old, ref2_dec_new], dim=1))
+    torch.testing.assert_close(dec_c.bias_mature, ref2_dec_b)
+
+    # 3) old_in == 0 edge case (all decoder mature columns belong to newly added nodes)
+    ae_all_new = NGAutoEncoder(
+        input_dim=6,
+        hidden_sizes=[2],
+        activation="sigmoid",
+        activation_latent="identity",
+        activation_last="sigmoid",
+    )
+    ae_all_new.plasticity_decoder_lr_ratio = ratio
+    ae_all_new.plasticity_new_decoder_lr_mode = "full_lr"
+    ae_all_new.neurogenesis_weight_decay = wd
+    dec0 = ae_all_new._decoder_layer(0)
+    dec0._last_new_input_start = 0
+    dec0._last_new_input_count = 2
+    opt0 = ae_all_new._optim_plasticity(level=0, lr=lr)
+    before0 = dec0.weight_mature.detach().clone()
+    loss0 = ae_all_new.reconstruction_error(ae_all_new.forward_partial(x0, 0), x0).mean()
+    loss0.backward()
+    opt0.step()
+    assert not torch.allclose(dec0.weight_mature, before0)
+
+
 if __name__ == "__main__":
     pytest.main()

@@ -69,7 +69,9 @@ def _validation_metrics(
         {
             f"resources/{name}": float(value)
             for name, value in resources.items()
-            if isinstance(value, (int, float)) and name != "seed"
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and name not in {"seed", "shared_process_condition_index"}
         }
     )
     return by_step

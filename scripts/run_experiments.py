@@ -1560,50 +1560,50 @@ def _refresh_thresholds_for_learned_classes(
     if not learned:
         raise ValueError("Threshold refresh requires at least one learned class")
     source = str(cfg.experiment.threshold.get("refresh_source", "dataset")).lower()
-    if source == "dataset":
-        threshold_subset = _get_combined_dataset(dm, learned, split="train")
-        threshold_loader = _dataloader(
-            threshold_subset,
-            batch_size=cfg.data.batch_size,
-            num_workers=cfg.data.num_workers,
-            shuffle=False,
-        )
-    elif source == "replay":
-        if replay is None:
-            raise ValueError("Replay-sourced threshold refresh requires replay to be enabled")
-        available = set(int(cls) for cls in replay.available_classes())
-        missing = [int(cls) for cls in learned if int(cls) not in available]
-        if missing:
-            raise RuntimeError(
-                "Replay-sourced threshold refresh is missing learned classes: "
-                f"{missing}"
+    with _preserve_all_rng():
+        if source == "dataset":
+            threshold_subset = _get_combined_dataset(dm, learned, split="train")
+            threshold_loader = _dataloader(
+                threshold_subset,
+                batch_size=cfg.data.batch_size,
+                num_workers=cfg.data.num_workers,
+                shuffle=False,
             )
-        n_per_class = int(
-            cfg.experiment.threshold.get("refresh_samples_per_class", 1024)
-        )
-        if n_per_class <= 0:
-            raise ValueError("threshold.refresh_samples_per_class must be positive")
-        samples: list[torch.Tensor] = []
-        labels: list[torch.Tensor] = []
-        use_diag_counter = "counter" in inspect.signature(replay.sample_images).parameters
-        with _preserve_all_rng():
+        elif source == "replay":
+            if replay is None:
+                raise ValueError("Replay-sourced threshold refresh requires replay to be enabled")
+            available = set(int(cls) for cls in replay.available_classes())
+            missing = [int(cls) for cls in learned if int(cls) not in available]
+            if missing:
+                raise RuntimeError(
+                    "Replay-sourced threshold refresh is missing learned classes: "
+                    f"{missing}"
+                )
+            n_per_class = int(
+                cfg.experiment.threshold.get("refresh_samples_per_class", 1024)
+            )
+            if n_per_class <= 0:
+                raise ValueError("threshold.refresh_samples_per_class must be positive")
+            samples: list[torch.Tensor] = []
+            labels: list[torch.Tensor] = []
+            use_diag_counter = "counter" in inspect.signature(replay.sample_images).parameters
             for cls in learned:
                 kwargs = {"counter": "diagnostic"} if use_diag_counter else {}
                 generated = replay.sample_images(int(cls), n_per_class, **kwargs).detach().cpu()
                 samples.append(generated)
                 labels.append(torch.full((n_per_class,), int(cls), dtype=torch.long))
-        threshold_subset = TensorDataset(torch.cat(samples), torch.cat(labels))
-        threshold_loader = _dataloader(
-            threshold_subset,
-            batch_size=cfg.data.batch_size,
-            num_workers=0,
-            shuffle=False,
-        )
-    else:
-        raise ValueError(
-            f"Unknown threshold.refresh_source {source!r}; expected dataset or replay"
-        )
-    values = _collect_thresholds(model, threshold_loader, cfg, logger=logger)
+            threshold_subset = TensorDataset(torch.cat(samples), torch.cat(labels))
+            threshold_loader = _dataloader(
+                threshold_subset,
+                batch_size=cfg.data.batch_size,
+                num_workers=0,
+                shuffle=False,
+            )
+        else:
+            raise ValueError(
+                f"Unknown threshold.refresh_source {source!r}; expected dataset or replay"
+            )
+        values = _collect_thresholds(model, threshold_loader, cfg, logger=logger)
     for level, value in enumerate(values):
         logger.log_metrics(
             {f"threshold_refresh/before_class_{before_class}/level_{level}": float(value)},
@@ -1981,16 +1981,37 @@ def _bootstrap_replay(
     batch_size: int,
     num_workers: int,
     reset_stats: bool = False,
+    preserve_counts: bool = False,
 ) -> None:
     if reset_stats:
+        saved_gen = dict(getattr(replay, "generated_counts", {})) if preserve_counts else {}
+        saved_diag = (
+            dict(getattr(replay, "diagnostic_generated_counts", {})) if preserve_counts else {}
+        )
         reset_fn = getattr(replay, "reset", None)
         if callable(reset_fn):
-            reset_fn()
+            try:
+                accepts_clear = "clear_counts" in inspect.signature(reset_fn).parameters
+            except (TypeError, ValueError):
+                accepts_clear = False
+            if preserve_counts and accepts_clear:
+                reset_fn(clear_counts=False)
+            else:
+                reset_fn()
         else:
             if hasattr(replay, "stats"):
                 replay.stats.clear()
             if hasattr(replay, "set_class_weights"):
                 replay.set_class_weights({})
+        if preserve_counts:
+            gen_attr = getattr(replay, "generated_counts", None)
+            if isinstance(gen_attr, dict):
+                gen_attr.clear()
+                gen_attr.update(saved_gen)
+            diag_attr = getattr(replay, "diagnostic_generated_counts", None)
+            if isinstance(diag_attr, dict):
+                diag_attr.clear()
+                diag_attr.update(saved_diag)
 
     t_total = time.perf_counter()
     for cls in classes:
@@ -2344,79 +2365,81 @@ def _collect_replay_step_diagnostics(
     was_training = bool(getattr(model, "training", True))
 
     with _preserve_all_rng(), torch.no_grad():
-        model.eval()
-        for cls in sorted({int(c) for c in classes if int(c) in desc}):
-            cls_desc = desc[cls]
-            row: dict[str, Any] = {
-                "step": int(step),
-                "replay_class": int(cls),
-                "real_count": int(cls_desc.get("count", 0)),
-                "generated_count": int(cls_desc.get("generated_count", 0)),
-                "latent_mean_error": "",
-                "covariance_error": "",
-                "cov_condition": cls_desc.get("cov_condition", ""),
-                "round_trip_error": "",
-                "nearest_neighbor_mean": "",
-                "nearest_neighbor_p95": "",
-                "generated_diversity": cls_desc.get("latent_var_mean", ""),
-                "real_error_p50": "",
-                "real_error_p95": "",
-                "generated_error_p50": "",
-                "generated_error_p95": "",
-            }
-            if isinstance(replay, IntrinsicReplay) and cls in replay.stats:
-                n_diag = min(64, max(8, int(row["real_count"] or 8)))
-                z_gen = replay._sample_class_latent(cls, n_diag)
-                x_gen = replay.decoder(z_gen).detach()
-                mu_target = replay.stats[cls]["mean"].detach()
-                L_target = replay.stats[cls]["L"].detach()
-                cov_target = L_target @ L_target.T
-                z_centered = z_gen - z_gen.mean(dim=0, keepdim=True)
-                cov_gen = (
-                    (z_centered.T @ z_centered) / max(z_gen.size(0) - 1, 1)
-                )
-                z_re = model.encoder(x_gen)
-                round_trip = torch.linalg.norm(z_re - z_gen, dim=1)
-                gen_recon = model.forward_partial(x_gen, top_level)
-                gen_err = model.reconstruction_error(gen_recon, x_gen).detach().float().cpu()
+        try:
+            model.eval()
+            for cls in sorted({int(c) for c in classes if int(c) in desc}):
+                cls_desc = desc[cls]
+                row: dict[str, Any] = {
+                    "step": int(step),
+                    "replay_class": int(cls),
+                    "real_count": int(cls_desc.get("count", 0)),
+                    "generated_count": int(cls_desc.get("generated_count", 0)),
+                    "latent_mean_error": "",
+                    "covariance_error": "",
+                    "cov_condition": cls_desc.get("cov_condition", ""),
+                    "round_trip_error": "",
+                    "nearest_neighbor_mean": "",
+                    "nearest_neighbor_p95": "",
+                    "generated_diversity": cls_desc.get("latent_var_mean", ""),
+                    "real_error_p50": "",
+                    "real_error_p95": "",
+                    "generated_error_p50": "",
+                    "generated_error_p95": "",
+                }
+                if isinstance(replay, IntrinsicReplay) and cls in replay.stats:
+                    n_diag = min(64, max(8, int(row["real_count"] or 8)))
+                    z_gen = replay._sample_class_latent(cls, n_diag)
+                    x_gen = replay.decoder(z_gen).detach()
+                    mu_target = replay.stats[cls]["mean"].detach()
+                    L_target = replay.stats[cls]["L"].detach()
+                    cov_target = L_target @ L_target.T
+                    z_centered = z_gen - z_gen.mean(dim=0, keepdim=True)
+                    cov_gen = (
+                        (z_centered.T @ z_centered) / max(z_gen.size(0) - 1, 1)
+                    )
+                    z_re = model.encoder(x_gen)
+                    round_trip = torch.linalg.norm(z_re - z_gen, dim=1)
+                    gen_recon = model.forward_partial(x_gen, top_level)
+                    gen_err = model.reconstruction_error(gen_recon, x_gen).detach().float().cpu()
 
-                row["latent_mean_error"] = float(
-                    torch.linalg.norm(z_gen.mean(dim=0) - mu_target).item()
-                )
-                row["covariance_error"] = float(torch.linalg.norm(cov_gen - cov_target).item())
-                row["round_trip_error"] = float(round_trip.mean().item())
-                row["generated_diversity"] = float(
-                    z_gen.var(dim=0, unbiased=False).mean().item()
-                )
-                row["generated_error_p50"] = float(torch.quantile(gen_err, 0.50).item())
-                row["generated_error_p95"] = float(torch.quantile(gen_err, 0.95).item())
+                    row["latent_mean_error"] = float(
+                        torch.linalg.norm(z_gen.mean(dim=0) - mu_target).item()
+                    )
+                    row["covariance_error"] = float(torch.linalg.norm(cov_gen - cov_target).item())
+                    row["round_trip_error"] = float(round_trip.mean().item())
+                    row["generated_diversity"] = float(
+                        z_gen.var(dim=0, unbiased=False).mean().item()
+                    )
+                    row["generated_error_p50"] = float(torch.quantile(gen_err, 0.50).item())
+                    row["generated_error_p95"] = float(torch.quantile(gen_err, 0.95).item())
 
-                # Measure nearest neighbors and real-image error percentiles against val split
-                try:
-                    val_subset = _get_class_dataset(dm, cls, split="val")
-                    if len(val_subset) > 0:
-                        val_loader = _dataloader(
-                            val_subset,
-                            batch_size=min(128, len(val_subset)),
-                            num_workers=0,
-                            shuffle=False,
-                        )
-                        val_batch = next(iter(val_loader))[0].to(device).view(-1, input_dim)
-                        dists = torch.cdist(x_gen.float(), val_batch.float()).min(dim=1).values
-                        real_recon = model.forward_partial(val_batch, top_level)
-                        real_err = (
-                            model.reconstruction_error(real_recon, val_batch).detach().float().cpu()
-                        )
-                        row["nearest_neighbor_mean"] = float(dists.mean().item())
-                        row["nearest_neighbor_p95"] = float(
-                            torch.quantile(dists.detach().float().cpu(), 0.95).item()
-                        )
-                        row["real_error_p50"] = float(torch.quantile(real_err, 0.50).item())
-                        row["real_error_p95"] = float(torch.quantile(real_err, 0.95).item())
-                except Exception:
-                    pass
-            rows.append(row)
-    model.train(was_training)
+                    # Measure nearest neighbors and real-image error percentiles against val split
+                    try:
+                        val_subset = _get_class_dataset(dm, cls, split="val")
+                        if len(val_subset) > 0:
+                            val_loader = _dataloader(
+                                val_subset,
+                                batch_size=min(128, len(val_subset)),
+                                num_workers=0,
+                                shuffle=False,
+                            )
+                            val_batch = next(iter(val_loader))[0].to(device).view(-1, input_dim)
+                            dists = torch.cdist(x_gen.float(), val_batch.float()).min(dim=1).values
+                            real_recon = model.forward_partial(val_batch, top_level)
+                            real_err = (
+                                model.reconstruction_error(real_recon, val_batch).detach().float().cpu()
+                            )
+                            row["nearest_neighbor_mean"] = float(dists.mean().item())
+                            row["nearest_neighbor_p95"] = float(
+                                torch.quantile(dists.detach().float().cpu(), 0.95).item()
+                            )
+                            row["real_error_p50"] = float(torch.quantile(real_err, 0.50).item())
+                            row["real_error_p95"] = float(torch.quantile(real_err, 0.95).item())
+                    except Exception:
+                        pass
+                rows.append(row)
+        finally:
+            model.train(was_training)
     return rows
 
 
@@ -3157,6 +3180,7 @@ def run(cfg: DictConfig) -> None:
                 batch_size=min(cfg.replay.stats_batch_size, cfg.data.batch_size),
                 num_workers=cfg.data.num_workers,
                 reset_stats=reset_replay_stats,
+                preserve_counts=True,
             )
             t_boot_inc_elapsed = time.perf_counter() - t_boot_inc0
             training_stats["replay_refresh_wall_seconds"] = float(training_stats["replay_refresh_wall_seconds"]) + t_boot_inc_elapsed

@@ -163,3 +163,53 @@ def test_predictive_coding_learn_class_does_not_pre_fit_or_replay_incoming_class
 
     assert fit_calls == []
     assert sampled_classes == [1, 1]
+
+
+def test_predictive_coding_ratio_and_consolidation_exclude_incoming_class(monkeypatch):
+    from utils.dataset_replay import DatasetReplay
+
+    torch.manual_seed(11)
+    trainer = _trainer(inference_steps=2)
+    replay = DatasetReplay(input_dim=8)
+    # Pre-populate both class 1 AND incoming class 2 to verify hard exclusion
+    replay.fit(
+        torch.utils.data.DataLoader(
+            torch.utils.data.TensorDataset(
+                torch.cat([torch.zeros(4, 8), torch.ones(4, 8)], dim=0),
+                torch.cat([torch.ones(4, dtype=torch.long), torch.full((4,), 2, dtype=torch.long)]),
+            ),
+            batch_size=4,
+        )
+    )
+    trainer.ir = replay
+    trainer.replay_mode = "ratio"
+    trainer.replay_ratio = 1.0
+    trainer.consolidation_epochs = 1
+    trainer.consolidation_lr_ratio = 0.5
+    trainer.fit_replay_after_class = False
+
+    sampled_classes: list[int] = []
+    fit_calls: list[int] = []
+    orig_sample = replay.sample_images
+    orig_fit = replay.fit
+
+    monkeypatch.setattr(
+        replay,
+        "sample_images",
+        lambda cls, n, **kw: (sampled_classes.append(int(cls)), orig_sample(cls, n, **kw))[1],
+    )
+    monkeypatch.setattr(
+        replay,
+        "fit",
+        lambda loader, **kw: (fit_calls.append(1), orig_fit(loader, **kw))[1],
+    )
+
+    incoming = torch.utils.data.DataLoader(
+        torch.utils.data.TensorDataset(torch.ones(4, 8), torch.full((4,), 2, dtype=torch.long)),
+        batch_size=2,
+    )
+    trainer.learn_class(2, incoming)
+
+    assert fit_calls == []
+    assert len(sampled_classes) >= 3  # main loop (2 batches) + consolidation loop (1+ batches)
+    assert set(sampled_classes) == {1}

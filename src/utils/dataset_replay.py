@@ -38,11 +38,12 @@ class DatasetReplay:
             )
         target[int(cls)] = int(target.get(int(cls), 0)) + int(count)
 
-    def reset(self) -> None:
+    def reset(self, *, clear_counts: bool = True) -> None:
         self.stats.clear()
         self._class_weights = {}
-        self.generated_counts.clear()
-        self.diagnostic_generated_counts.clear()
+        if clear_counts:
+            self.generated_counts.clear()
+            self.diagnostic_generated_counts.clear()
 
     def _normalize_samples(self, samples: torch.Tensor) -> torch.Tensor:
         flat = samples.view(samples.size(0), -1)

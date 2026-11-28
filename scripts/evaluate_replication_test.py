@@ -68,6 +68,14 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
             f"manifest={recorded_ckpt_sha!r} vs disk={actual_ckpt_sha!r}"
         )
 
+    recorded_cfg_sha = manifest.get("config_sha256")
+    actual_cfg_sha = sha256_file(config_path)
+    if not recorded_cfg_sha or recorded_cfg_sha != actual_cfg_sha:
+        raise ValueError(
+            f"Resolved config SHA-256 mismatch for {run_dir.name}: "
+            f"manifest={recorded_cfg_sha!r} vs disk={actual_cfg_sha!r}"
+        )
+
     cfg = OmegaConf.load(config_path)
     restore_dataset_location(cfg.data)
     payload = torch.load(final_ckpt, map_location="cpu", weights_only=True)
