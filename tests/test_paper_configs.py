@@ -220,3 +220,41 @@ def test_mnist_paper_configs_dataset_oracle_uses_replay_regimes(filename):
     assert runs["cl_dataset_oracle"].experiment.regime == "cl_ir"
     assert runs["cl_dataset_oracle"].replay.enabled is True
     assert runs["cl_dataset_oracle"].replay.mode == "dataset"
+
+
+def test_mnist_confirmation_matches_frozen_confirmatory_candidate():
+    runs = dict(_resolved_runs("mnist_confirmation.yaml"))
+    assert set(runs) == {
+        "ndl_dataset_oracle",
+        "cl_dataset_oracle",
+        "ndl_intrinsic",
+        "cl_intrinsic",
+        "ndl_no_replay",
+        "cl_no_replay",
+    }
+
+    for run_name, cfg in runs.items():
+        assert cfg.model.activation == "sigmoid"
+        assert cfg.model.activation_latent == "identity"
+        assert cfg.training.base_lr == pytest.approx(0.001)
+        assert cfg.training.pretrain_epochs == 50
+        assert cfg.experiment.threshold.percentile == pytest.approx(0.985)
+        assert list(cfg.experiment.base_classes) == [1, 7]
+        assert list(cfg.experiment.incremental_classes) == [0, 2, 3, 4, 5, 6, 8, 9]
+        if run_name.startswith("ndl_"):
+            assert cfg.neurogenesis.plasticity_epochs == 3
+            assert cfg.neurogenesis.stability_epochs == 11
+            assert cfg.neurogenesis.next_layer_epochs == 3
+            assert cfg.neurogenesis.growth_mode == "absolute"
+            assert cfg.neurogenesis.absolute_new_nodes == 1
+            assert list(cfg.neurogenesis.max_nodes_per_class) == [4, 5, 2, 3]
+            assert cfg.neurogenesis.stability_replay_mode == "paper"
+            assert cfg.experiment.threshold.refresh_before_class is True
+        else:
+            assert cfg.training.incremental_epochs == 3
+        if cfg.replay.enabled:
+            assert cfg.replay.sampling_mode == "paper"
+
+    assert runs["ndl_intrinsic"].experiment.threshold.refresh_source == "replay"
+    assert runs["ndl_dataset_oracle"].experiment.threshold.refresh_source == "dataset"
+    assert runs["ndl_no_replay"].experiment.threshold.refresh_source == "dataset"
