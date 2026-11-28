@@ -1122,8 +1122,17 @@ def update_campaign_manifest(
     source_git: Mapping[str, Any] | None = None,
     expected_run_ids: Sequence[str] | None = None,
     partial_seed_subset: bool = False,
+    expected_config_sha256: str | None = None,
 ) -> dict[str, Any]:
     campaign_dir.mkdir(parents=True, exist_ok=True)
+    actual_config_sha256 = sha256_file(config_path)
+    if expected_config_sha256 is not None and (
+        not actual_config_sha256 or actual_config_sha256 != expected_config_sha256
+    ):
+        raise ValueError(
+            f"Campaign config {config_path} drifted before manifest update: "
+            f"expected SHA-256 {expected_config_sha256}, found {actual_config_sha256!r}"
+        )
     completed = 0
     failed = 0
     for rm in run_manifests:
@@ -1151,7 +1160,7 @@ def update_campaign_manifest(
         "schema_version": 1,
         "campaign_id": campaign_id,
         "config_path": _run_relative_path(config_path, campaign_dir),
-        "config_sha256": sha256_file(config_path),
+        "config_sha256": actual_config_sha256,
         "updated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
         **git_payload,
         "counts": counts,

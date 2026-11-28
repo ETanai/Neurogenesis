@@ -1774,3 +1774,282 @@ def test_run_from_config_resets_cuda_peak_memory_between_conditions(
     final_step = val_metrics[len(rm0["class_order"])]
     assert "resources/peak_process_rss_is_process_lifetime" not in final_step
     assert "resources/shared_process_condition_index" not in final_step
+
+
+def _mini_cl_overrides() -> list[str]:
+    return [
+        "data=mnist",
+        "data.validation_fraction=0.25",
+        "data.split_seed=20260819",
+        "data.test_during_training=false",
+        "experiment=mnist_incremental",
+        "experiment.base_classes=[1,7]",
+        "experiment.incremental_classes=[0]",
+        "experiment.incremental_train_limit_per_class=4",
+        "experiment.regime=cl",
+        "replay.enabled=false",
+        "training.pretrain_epochs=1",
+        "training.incremental_epochs=1",
+        "logging.mlflow.enabled=false",
+    ]
+
+
+def test_evaluate_campaign_test_rejects_wrong_seed_copied_artifacts(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import scripts.evaluate_replication_test as eval_mod
+    import shutil
+    import yaml
+
+    out_dir = tmp_path / "wrong_seed_eval"
+    cfg_path = tmp_path / "mini_one_rep.yaml"
+    cfg_data = {
+        "description": "Copied wrong-seed preflight rejection test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_seed"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": _mini_cl_overrides()},
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+    run_from_config(cfg_path, output_dir=out_dir, resume=False)
+
+    run100_dir = out_dir / "cl_no_replay_seed_100"
+    run101_dir = out_dir / "cl_no_replay_seed_101"
+    shutil.copytree(run100_dir, run101_dir)
+    rm100 = json.loads((run100_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    rm101 = json.loads((run101_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    rm101["run_id"] = "cl_no_replay_seed_101"
+    rm101["seed"] = 101
+    (run101_dir / "run_manifest.json").write_text(json.dumps(rm101), encoding="utf-8")
+
+    cfg_two_rep = dict(cfg_data, repetitions=2)
+    arch_cfg = out_dir / "campaign_config.yaml"
+    arch_cfg.write_text(yaml.safe_dump(cfg_two_rep, sort_keys=False), encoding="utf-8")
+    update_campaign_manifest(
+        campaign_dir=out_dir,
+        campaign_id=out_dir.name,
+        config_path=arch_cfg,
+        run_manifests=[rm100, rm101],
+        expected_run_ids=["cl_no_replay_seed_100", "cl_no_replay_seed_101"],
+    )
+
+    orig_eval = eval_mod.evaluate_run_on_test
+    eval_calls: list[Path] = []
+    monkeypatch.setattr(
+        eval_mod,
+        "evaluate_run_on_test",
+        lambda path, **kw: (eval_calls.append(path), [])[1],
+    )
+
+    # 1) Copied resolved_config.yaml still records seed 100 -> rejected in preflight before eval
+    with pytest.raises(ValueError, match="Resolved config seed mismatch"):
+        evaluate_campaign_test(out_dir)
+    assert eval_calls == []
+
+    # 2) Even if resolved_config.yaml is rewritten to seed 101 with matching hash, final.pt still records seed 100
+    from omegaconf import open_dict
+    from utils.replication_artifacts import sha256_file
+
+    resolved101 = run101_dir / "resolved_config.yaml"
+    cfg101 = OmegaConf.load(resolved101)
+    with open_dict(cfg101):
+        cfg101.seed = 101
+    resolved101.write_text(OmegaConf.to_yaml(cfg101, resolve=True), encoding="utf-8")
+    rm101["config_sha256"] = sha256_file(resolved101)
+    (run101_dir / "run_manifest.json").write_text(json.dumps(rm101), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Checkpoint seed mismatch"):
+        evaluate_campaign_test(out_dir)
+    assert eval_calls == []
+
+    # Direct evaluate_run_on_test must also reject the checkpoint seed mismatch
+    monkeypatch.setattr(eval_mod, "evaluate_run_on_test", orig_eval)
+    with pytest.raises(ValueError, match="Checkpoint seed mismatch"):
+        orig_eval(run101_dir)
+
+
+def test_run_paper_config_rejects_campaign_config_archive_drift(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import scripts.run_paper_config as rpc
+    from scripts.run_experiments import run as real_run
+    from utils.replication_artifacts import sha256_bytes
+    import yaml
+
+    cfg_path = tmp_path / "mini_two_conds.yaml"
+    cfg_data = {
+        "description": "Archive drift rejection test",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100, "strategy": "sequential"},
+        "mlflow": {"run_name_prefix": "mini_drift"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": _mini_cl_overrides()},
+            {"name": "cl_no_replay_b", "description": "Cond B", "overrides": _mini_cl_overrides()},
+        ],
+    }
+    raw_bytes = yaml.safe_dump(cfg_data, sort_keys=False).encode("utf-8")
+    cfg_path.write_bytes(raw_bytes)
+    orig_sha = sha256_bytes(raw_bytes)
+
+    # 1) Archive tampered between runs via on_run_completed must fail before condition 2 trains
+    out_between = tmp_path / "drift_between"
+
+    def _tamper_between(run_dir: Path, rm: dict) -> None:
+        if rm["condition"] == "cl_no_replay":
+            (out_between / "campaign_config.yaml").write_bytes(raw_bytes + b"\n# drifted between runs\n")
+
+    with pytest.raises(ValueError, match="drifted before running"):
+        run_from_config(cfg_path, output_dir=out_between, resume=False, on_run_completed=_tamper_between)
+
+    cm_between = json.loads((out_between / "campaign_manifest.json").read_text(encoding="utf-8"))
+    assert cm_between["config_sha256"] == orig_sha
+    assert not (out_between / "cl_no_replay_b_seed_100").exists()
+
+    # 2) Archive tampered mid-run must fail before publishing a certified manifest for the edited YAML
+    out_during = tmp_path / "drift_during"
+    call_counter = {"n": 0}
+
+    def _run_and_tamper_second(cfg):
+        call_counter["n"] += 1
+        res = real_run(cfg)
+        if call_counter["n"] == 2:
+            (out_during / "campaign_config.yaml").write_bytes(raw_bytes + b"\n# drifted mid-run\n")
+        return res
+
+    monkeypatch.setattr(rpc, "run", _run_and_tamper_second)
+    with pytest.raises(ValueError, match="drifted before manifest update"):
+        run_from_config(cfg_path, output_dir=out_during, resume=False)
+
+    cm_during = json.loads((out_during / "campaign_manifest.json").read_text(encoding="utf-8"))
+    assert cm_during["config_sha256"] == orig_sha
+    assert len(cm_during["runs"]) == 1
+    rm2 = json.loads((out_during / "cl_no_replay_b_seed_100" / "run_manifest.json").read_text(encoding="utf-8"))
+    assert rm2["status"] == "completed"
+
+
+def test_run_paper_config_random_seed_resume_preserves_frozen_roster(
+    tmp_path: Path, patched_mnist, monkeypatch
+):
+    import scripts.run_paper_config as rpc
+    from scripts.run_experiments import run as real_run
+    import yaml
+
+    out_dir = tmp_path / "random_resume"
+    cfg_path = tmp_path / "mini_random_resume.yaml"
+    cfg_data = {
+        "description": "Random-seed resume preserves frozen roster",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 2,
+        "seed": {"base": 100, "strategy": "random"},
+        "mlflow": {"run_name_prefix": "mini_rand_resume"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": _mini_cl_overrides()},
+        ],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    # Initial attempt draws [100, 101]; interrupt during seed 101
+    monkeypatch.setattr(rpc, "_generate_seeds", lambda *_a, **_kw: [100, 101])
+
+    def _interrupt_on_101(cfg):
+        if int(cfg.seed) == 101:
+            raise RuntimeError("simulated interruption at seed 101")
+        return real_run(cfg)
+
+    monkeypatch.setattr(rpc, "run", _interrupt_on_101)
+    with pytest.raises(RuntimeError, match="simulated interruption at seed 101"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=False,
+            source_git={"git_commit": "commit_rand", "git_dirty": False},
+        )
+
+    cm_partial = json.loads((out_dir / "campaign_manifest.json").read_text(encoding="utf-8"))
+    assert cm_partial["expected_run_ids"] == ["cl_no_replay_seed_100", "cl_no_replay_seed_101"]
+
+    # On resume, even if _generate_seeds would draw [102, 103], runner recovers [100, 101] and skips 100
+    monkeypatch.setattr(rpc, "_generate_seeds", lambda *_a, **_kw: [102, 103])
+    executed_seeds: list[int] = []
+
+    def _track_resumed(cfg):
+        executed_seeds.append(int(cfg.seed))
+        return real_run(cfg)
+
+    monkeypatch.setattr(rpc, "run", _track_resumed)
+    run_from_config(
+        cfg_path,
+        output_dir=out_dir,
+        resume=True,
+        source_git={"git_commit": "commit_rand", "git_dirty": False},
+    )
+
+    assert executed_seeds == [101]
+    assert not (out_dir / "cl_no_replay_seed_102").exists()
+    cm_final = json.loads((out_dir / "campaign_manifest.json").read_text(encoding="utf-8"))
+    assert cm_final["expected_run_ids"] == ["cl_no_replay_seed_100", "cl_no_replay_seed_101"]
+    assert cm_final["counts"] == {"completed": 2, "failed": 0, "pending": 0, "total": 2}
+    assert evaluate_campaign_test(out_dir).is_file()
+
+
+def test_single_rep_random_campaign_enforces_exact_int_seed_base(tmp_path: Path, patched_mnist):
+    from utils.replication_artifacts import sha256_file
+    import yaml
+
+    out_bad = tmp_path / "bad_base_run"
+    bad_cfg = tmp_path / "bad_base.yaml"
+    bad_data = {
+        "description": "Float seed.base rejection",
+        "evidence_tier": "smoke",
+        "allow_unresolved_record": True,
+        "repetitions": 1,
+        "seed": {"base": 100.5, "strategy": "random"},
+        "mlflow": {"run_name_prefix": "mini_bad_base"},
+        "runs": [
+            {"name": "cl_no_replay", "description": "Cond A", "overrides": _mini_cl_overrides()},
+        ],
+    }
+    bad_cfg.write_text(yaml.safe_dump(bad_data, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid integer"):
+        run_from_config(bad_cfg, output_dir=out_bad, resume=False)
+
+    out_dir = tmp_path / "single_rep_random"
+    cfg_path = tmp_path / "single_rep_random.yaml"
+    cfg_data = dict(bad_data, seed={"base": 100, "strategy": "random"})
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+    run_from_config(cfg_path, output_dir=out_dir, resume=False)
+
+    arch_cfg = out_dir / "campaign_config.yaml"
+    cm_path = out_dir / "campaign_manifest.json"
+    cm = json.loads(cm_path.read_text(encoding="utf-8"))
+
+    # 1) Mismatched integer base on 1-rep random campaign must be rejected
+    arch_cfg.write_text(
+        yaml.safe_dump(dict(cfg_data, seed={"base": 200, "strategy": "random"}), sort_keys=False),
+        encoding="utf-8",
+    )
+    cm["config_sha256"] = sha256_file(arch_cfg)
+    cm_path.write_text(json.dumps(cm), encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete against frozen config"):
+        evaluate_campaign_test(out_dir)
+
+    # 2) Float base on 1-rep and 2-rep random configs must be rejected
+    for reps in (1, 2):
+        arch_cfg.write_text(
+            yaml.safe_dump(
+                dict(cfg_data, repetitions=reps, seed={"base": 100.5, "strategy": "random"}),
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        cm["config_sha256"] = sha256_file(arch_cfg)
+        cm_path.write_text(json.dumps(cm), encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid integer"):
+            evaluate_campaign_test(out_dir)

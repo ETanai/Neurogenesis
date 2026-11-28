@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import sys
 from pathlib import Path
@@ -65,7 +66,13 @@ def _parse_exact_int(value: Any, *, field: str, context: str) -> int:
     raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}")
 
 
-def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -> list[dict[str, Any]]:
+def _load_and_verify_run_artifacts(
+    run_dir: Path,
+    *,
+    expected_condition: str | None = None,
+    expected_seed: int | None = None,
+    expected_campaign_id: str | None = None,
+) -> tuple[dict[str, Any], Any, dict[str, Any], list[int], list[int]]:
     manifest_path = run_dir / "run_manifest.json"
     config_path = run_dir / "resolved_config.yaml"
     final_ckpt = run_dir / "checkpoints" / "final.pt"
@@ -73,27 +80,42 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
         raise FileNotFoundError(f"Incomplete run directory for test evaluation: {run_dir}")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if str(manifest.get("run_id") or "") != run_dir.name:
+        raise ValueError(
+            f"Run identity mismatch for directory {run_dir.name}: "
+            f"run_manifest.json run_id={manifest.get('run_id')!r}"
+        )
+    if manifest.get("status") != "completed":
+        raise ValueError(f"Cannot evaluate non-completed run {run_dir.name} (status={manifest.get('status')!r})")
+
     cond_raw = str(manifest.get("condition") or "").strip()
     seed_int = _parse_exact_int(
         manifest.get("seed"),
         field="seed",
         context=f"{run_dir.name}/run_manifest.json",
     )
-    if (
-        not cond_raw
-        or str(manifest.get("run_id") or "") != run_dir.name
-        or run_dir.name != f"{cond_raw}_seed_{seed_int}"
-    ):
+    if not cond_raw or run_dir.name != f"{cond_raw}_seed_{seed_int}":
         raise ValueError(
             f"Run identity mismatch for directory {run_dir.name}: "
             f"run_manifest.json run_id={manifest.get('run_id')!r}, "
             f"condition={manifest.get('condition')!r}, seed={manifest.get('seed')!r}"
         )
-    if manifest.get("status") != "completed":
-        raise ValueError(f"Cannot evaluate non-completed run {run_dir.name} (status={manifest.get('status')!r})")
+    if expected_condition is not None and cond_raw != expected_condition:
+        raise ValueError(
+            f"Condition mismatch for {run_dir.name}: roster={expected_condition!r} vs manifest={manifest.get('condition')!r}"
+        )
+    if expected_seed is not None and seed_int != expected_seed:
+        raise ValueError(
+            f"Seed mismatch for {run_dir.name}: roster={expected_seed!r} vs manifest={manifest.get('seed')!r}"
+        )
+    if expected_campaign_id is not None and str(manifest.get("campaign_id") or "").strip() != expected_campaign_id:
+        raise ValueError(
+            f"Campaign ID mismatch for {run_dir.name}: expected {expected_campaign_id!r}, got {manifest.get('campaign_id')!r}"
+        )
 
     recorded_ckpt_sha = ((manifest.get("checkpoints") or {}).get("sha256") or {}).get("final")
-    actual_ckpt_sha = sha256_file(final_ckpt)
+    raw_ckpt_bytes = final_ckpt.read_bytes()
+    actual_ckpt_sha = sha256_bytes(raw_ckpt_bytes)
     if not recorded_ckpt_sha or recorded_ckpt_sha != actual_ckpt_sha:
         raise ValueError(
             f"Final checkpoint SHA-256 mismatch for {run_dir.name}: "
@@ -110,8 +132,28 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
         )
 
     cfg = OmegaConf.create(raw_cfg_bytes.decode("utf-8"))
-    restore_dataset_location(cfg.data)
-    payload = torch.load(final_ckpt, map_location="cpu", weights_only=True)
+    cfg_seed = _parse_exact_int(
+        cfg.get("seed"),
+        field="seed",
+        context=f"{run_dir.name}/resolved_config.yaml",
+    )
+    if cfg_seed != seed_int:
+        raise ValueError(
+            f"Resolved config seed mismatch for {run_dir.name}: "
+            f"manifest={seed_int} vs config={cfg_seed}"
+        )
+
+    payload = torch.load(io.BytesIO(raw_ckpt_bytes), map_location="cpu", weights_only=True)
+    ckpt_seed = _parse_exact_int(
+        payload.get("seed"),
+        field="seed",
+        context=f"{run_dir.name}/checkpoints/final.pt",
+    )
+    if ckpt_seed != seed_int:
+        raise ValueError(
+            f"Checkpoint seed mismatch for {run_dir.name}: "
+            f"manifest={seed_int} vs checkpoint={ckpt_seed}"
+        )
 
     stored_widths = [int(w) for w in payload.get("hidden_sizes", [])]
     manifest_widths = [int(w) for w in manifest.get("final_widths", [])]
@@ -119,6 +161,18 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
         raise ValueError(
             f"Checkpoint hidden_sizes {stored_widths} do not match manifest final_widths {manifest_widths} in {run_dir.name}"
         )
+    expected_order = [int(c) for c in manifest.get("class_order", [])]
+    learned_classes = [int(c) for c in payload.get("learned", expected_order)]
+    if not learned_classes or (expected_order and learned_classes != expected_order):
+        raise ValueError(
+            f"Checkpoint learned classes {learned_classes} do not match expected class_order {expected_order} in {run_dir.name}"
+        )
+    return manifest, cfg, payload, stored_widths, learned_classes
+
+
+def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -> list[dict[str, Any]]:
+    manifest, cfg, payload, stored_widths, learned_classes = _load_and_verify_run_artifacts(run_dir)
+    restore_dataset_location(cfg.data)
     cfg.model.hidden_sizes = stored_widths
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -141,11 +195,6 @@ def evaluate_run_on_test(run_dir: Path, *, device: torch.device | None = None) -
             )
 
     expected_order = [int(c) for c in manifest.get("class_order", [])]
-    learned_classes = [int(c) for c in payload.get("learned", expected_order)]
-    if not learned_classes or (expected_order and learned_classes != expected_order):
-        raise ValueError(
-            f"Checkpoint learned classes {learned_classes} do not match expected class_order {expected_order} in {run_dir.name}"
-        )
     top_level = len(stored_widths) - 1
     param_count = int(sum(p.numel() for p in model.parameters()))
     if int(manifest.get("parameter_count", 0)) not in (0, param_count):
@@ -323,15 +372,15 @@ def evaluate_campaign_test(
             )
             seed_cfg = spec.get("seed", {}) or {}
             strategy = str(seed_cfg.get("strategy", "sequential")).lower()
+            base_seed = _parse_exact_int(
+                seed_cfg.get("base", 42),
+                field="seed.base",
+                context=str(cfg_file),
+            )
             frozen_conds = [str(r.get("name", "run")) for r in spec["runs"]]
             expected_cond_set = set(frozen_conds)
-            if strategy != "random":
-                base_seed = _parse_exact_int(
-                    seed_cfg.get("base", 42),
-                    field="seed.base",
-                    context=str(cfg_file),
-                )
-                frozen_seeds = [base_seed + i for i in range(reps)]
+            if strategy != "random" or reps <= 1:
+                frozen_seeds = [base_seed] if reps <= 1 else [base_seed + i for i in range(reps)]
                 frozen_expected = [
                     f"{cond}_seed_{seed}" for seed in frozen_seeds for cond in frozen_conds
                 ]
@@ -407,44 +456,12 @@ def evaluate_campaign_test(
                 f"condition={rm_entry.get('condition')!r}, seed={rm_entry.get('seed')!r}"
             )
         run_dir = campaign_dir / run_id
-        manifest_file = run_dir / "run_manifest.json"
-        config_file = run_dir / "resolved_config.yaml"
-        ckpt_file = run_dir / "checkpoints" / "final.pt"
-        if not manifest_file.is_file() or not config_file.is_file() or not ckpt_file.is_file():
-            raise FileNotFoundError(f"Incomplete run directory for test evaluation: {run_dir}")
-        rm = json.loads(manifest_file.read_text(encoding="utf-8"))
-        if rm.get("status") != "completed":
-            raise ValueError(
-                f"Cannot evaluate non-completed run {run_id} (status={rm.get('status')!r})"
-            )
-        if str(rm.get("run_id") or "") != run_id:
-            raise ValueError(
-                f"Run identity mismatch for {run_id}: manifest run_id={rm.get('run_id')!r}"
-            )
-        rm_cond = str(rm.get("condition") or "").strip()
-        rm_seed = _parse_exact_int(
-            rm.get("seed"),
-            field="seed",
-            context=f"{run_id}/run_manifest.json",
+        _load_and_verify_run_artifacts(
+            run_dir,
+            expected_condition=entry_cond,
+            expected_seed=entry_seed,
+            expected_campaign_id=expected_campaign_id,
         )
-        if rm_cond != entry_cond:
-            raise ValueError(
-                f"Condition mismatch for {run_id}: roster={entry_cond!r} vs manifest={rm.get('condition')!r}"
-            )
-        if rm_seed != entry_seed:
-            raise ValueError(
-                f"Seed mismatch for {run_id}: roster={entry_seed!r} vs manifest={rm.get('seed')!r}"
-            )
-        if str(rm.get("campaign_id") or "").strip() != expected_campaign_id:
-            raise ValueError(
-                f"Campaign ID mismatch for {run_id}: expected {expected_campaign_id!r}, got {rm.get('campaign_id')!r}"
-            )
-        rec_ckpt_sha = ((rm.get("checkpoints") or {}).get("sha256") or {}).get("final")
-        if not rec_ckpt_sha or rec_ckpt_sha != sha256_file(ckpt_file):
-            raise ValueError(f"Final checkpoint SHA-256 mismatch for {run_id}")
-        rec_cfg_sha = rm.get("config_sha256")
-        if not rec_cfg_sha or rec_cfg_sha != sha256_file(config_file):
-            raise ValueError(f"Resolved config SHA-256 mismatch for {run_id}")
         preflight_dirs.append(run_dir)
 
     all_rows: list[dict[str, Any]] = []

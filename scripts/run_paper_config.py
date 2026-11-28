@@ -42,6 +42,7 @@ from utils.replication_artifacts import (
     _current_process_rss_bytes,
     git_info,
     reset_cuda_peak_memory,
+    sha256_bytes,
     sha256_file,
     training_source_sha256,
     update_campaign_manifest,
@@ -57,15 +58,106 @@ except ImportError:  # pragma: no cover - optional dependency
     mlflow = None
 
 
+def _parse_exact_int(value: Any, *, field: str, context: str) -> int:
+    if isinstance(value, (bool, float)) or value is None:
+        raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError(f"Blank integer value for field {field!r} in {context}")
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}") from exc
+    raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}")
+
+
 def _generate_seeds(num_reps: int, seed_cfg: dict) -> list[int]:
-    base = int(seed_cfg.get("base", 42))
+    base = _parse_exact_int(seed_cfg.get("base", 42), field="seed.base", context="paper config")
     strategy = str(seed_cfg.get("strategy", "sequential")).lower()
     if num_reps <= 1:
         return [base]
     if strategy == "random":
         rng = random.SystemRandom()
-        return [rng.randrange(1, 2**32 - 1) for _ in range(num_reps)]
+        drawn: list[int] = []
+        seen: set[int] = set()
+        while len(drawn) < num_reps:
+            candidate = rng.randrange(1, 2**32 - 1)
+            if candidate not in seen:
+                seen.add(candidate)
+                drawn.append(candidate)
+        return drawn
     return [base + i for i in range(num_reps)]
+
+
+def _recover_resume_seeds(
+    existing_campaign: Mapping[str, Any],
+    *,
+    run_names: Sequence[str],
+    repetitions: int,
+    summary_root: Path,
+    selected_seed: int | None,
+) -> list[int]:
+    expected_ids = existing_campaign.get("expected_run_ids")
+    if not isinstance(expected_ids, list) or not expected_ids:
+        raise ValueError(
+            f"Cannot resume random-seed campaign in {summary_root}: "
+            "campaign_manifest.json lacks expected_run_ids."
+        )
+    expected_cond_set = set(run_names)
+    conds_by_seed: dict[int, set[str]] = {}
+    recovered_seeds: list[int] = []
+    for raw_rid in expected_ids:
+        rid = str(raw_rid).strip()
+        cond_part, sep, seed_part = rid.rpartition("_seed_")
+        if sep != "_seed_" or cond_part not in expected_cond_set:
+            raise ValueError(
+                f"Cannot resume campaign in {summary_root}: invalid expected_run_id {raw_rid!r}."
+            )
+        seed_int = _parse_exact_int(
+            seed_part,
+            field="seed",
+            context=f"{summary_root}/campaign_manifest.json ({rid})",
+        )
+        if seed_int not in conds_by_seed:
+            conds_by_seed[seed_int] = set()
+            recovered_seeds.append(seed_int)
+        conds_by_seed[seed_int].add(cond_part)
+
+    if bool(existing_campaign.get("partial_seed_subset", False)):
+        if selected_seed is None or recovered_seeds != [selected_seed]:
+            raise ValueError(
+                f"Cannot resume partial-seed campaign in {summary_root} without matching selected_seed "
+                f"(recovered={recovered_seeds}, selected_seed={selected_seed})."
+            )
+    else:
+        if (
+            len(recovered_seeds) != repetitions
+            or len(expected_ids) != repetitions * len(run_names)
+            or any(seen != expected_cond_set for seen in conds_by_seed.values())
+        ):
+            raise ValueError(
+                f"Cannot resume random-seed campaign in {summary_root}: "
+                "inconsistent frozen seed roster in expected_run_ids."
+            )
+
+    recovered_set = set(recovered_seeds)
+    for entry in existing_campaign.get("runs") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_seed = _parse_exact_int(
+            entry.get("seed"),
+            field="seed",
+            context=f"{summary_root}/campaign_manifest.json",
+        )
+        if entry_seed not in recovered_set:
+            raise ValueError(
+                f"Cannot resume campaign in {summary_root}: run entry seed {entry_seed} "
+                f"is absent from recovered roster {recovered_seeds}."
+            )
+    return recovered_seeds
 
 
 def _compose_cfg(overrides: Sequence[str]):
@@ -376,16 +468,22 @@ def run_from_config(
     on_run_completed: Callable[[Path, Mapping[str, Any]], None] | None = None,
     source_git: Mapping[str, Any] | None = None,
 ) -> Path:
-    data = OmegaConf.to_container(OmegaConf.load(config_path), resolve=True)
+    raw_config_bytes = config_path.read_bytes()
+    pinned_config_sha256 = sha256_bytes(raw_config_bytes)
+    data = OmegaConf.to_container(
+        OmegaConf.create(raw_config_bytes.decode("utf-8")), resolve=True
+    )
     if not isinstance(data, dict):
         raise ValueError(f"Paper config {config_path} must be a mapping at the top level.")
 
-    repetitions = max(int(data.get("repetitions", 1)), 1)
+    repetitions = max(
+        _parse_exact_int(data.get("repetitions", 1), field="repetitions", context=str(config_path)),
+        1,
+    )
     seed_cfg = data.get("seed", {}) or {}
-    seeds = _generate_seeds(repetitions, seed_cfg)
-    if selected_seed is not None and selected_seed not in seeds:
-        raise ValueError(f"Seed {selected_seed} is absent from the frozen campaign: {seeds}")
+    strategy = str(seed_cfg.get("strategy", "sequential")).lower()
     runs = _ensure_runs(data.get("runs", []))
+    run_names = [str(run_spec.get("name", "run")) for run_spec in runs]
     mlflow_cfg = data.get("mlflow", {}) or {}
     experiment_name_base = mlflow_cfg.get("experiment_name")
     tracking_uri = mlflow_cfg.get("tracking_uri")
@@ -418,6 +516,7 @@ def run_from_config(
     archived_claims = summary_root / "claims.yaml"
     archived_config = summary_root / "campaign_config.yaml"
 
+    seeds: list[int] | None = None
     campaign_manifest_path = summary_root / "campaign_manifest.json"
     if resume and campaign_manifest_path.is_file():
         existing_campaign = OmegaConf.to_container(OmegaConf.load(campaign_manifest_path), resolve=True)
@@ -431,7 +530,7 @@ def run_from_config(
                     f"cached_dirty={bool(existing_campaign.get('git_dirty', False))})."
                 )
             old_hash = existing_campaign.get("config_sha256")
-            cur_hash = sha256_file(config_path)
+            cur_hash = pinned_config_sha256
             if old_hash and cur_hash and old_hash != cur_hash:
                 raise ValueError(
                     f"Cannot resume campaign in {summary_root}: config hash changed "
@@ -471,11 +570,33 @@ def run_from_config(
                     raise ValueError(
                         f"Cannot resume campaign in {summary_root}: claims.yaml hash changed."
                     )
+            if strategy == "random" and repetitions > 1:
+                seeds = _recover_resume_seeds(
+                    existing_campaign,
+                    run_names=run_names,
+                    repetitions=repetitions,
+                    summary_root=summary_root,
+                    selected_seed=selected_seed,
+                )
+
+    if seeds is None:
+        seeds = _generate_seeds(repetitions, seed_cfg)
+    if selected_seed is not None and selected_seed not in seeds:
+        raise ValueError(f"Seed {selected_seed} is absent from the frozen campaign: {seeds}")
 
     if claims_src and claims_src.is_file():
         shutil.copy2(claims_src, archived_claims)
-    if config_path.resolve() != archived_config.resolve():
-        shutil.copy2(config_path, archived_config)
+    summary_root.mkdir(parents=True, exist_ok=True)
+    if not archived_config.is_file() or (
+        not resume and config_path.resolve() != archived_config.resolve()
+    ):
+        tmp_arch = archived_config.with_name(archived_config.name + ".tmp")
+        tmp_arch.write_bytes(raw_config_bytes)
+        tmp_arch.replace(archived_config)
+    if sha256_file(archived_config) != pinned_config_sha256:
+        raise ValueError(
+            f"Archived campaign config {archived_config} does not match parsed bytes ({pinned_config_sha256})."
+        )
 
     run_manifests: list[dict[str, Any]] = []
     process_run_index = 0
@@ -488,8 +609,7 @@ def run_from_config(
     partial_seed_subset = selected_seed is not None
     live_splits_cache: dict[str, Any] = {}
 
-    for rep_idx in range(repetitions):
-        seed_value = seeds[rep_idx]
+    for rep_idx, seed_value in enumerate(seeds):
         if selected_seed is not None and seed_value != selected_seed:
             continue
         rep_suffix = f"_rep{rep_idx + 1}" if repetitions > 1 else ""
@@ -636,6 +756,11 @@ def run_from_config(
                     run_manifests.append(cached_rm)
                     continue
 
+            if sha256_file(archived_config) != pinned_config_sha256:
+                raise ValueError(
+                    f"Archived campaign config {archived_config} drifted before running {run_id}: "
+                    f"expected {pinned_config_sha256}, found {sha256_file(archived_config)!r}."
+                )
             print(
                 "\n=== Running {cfg_name}: {desc} | repeat {cur}/{total} | seed={seed} ===".format(
                     cfg_name=config_path.stem,
@@ -701,41 +826,6 @@ def run_from_config(
                             f"Paired CL control '{run_name}' dataset split_sha256 {cur_ds.get('split_sha256')} "
                             f"does not match source NDL {source_ds.get('split_sha256')}."
                         )
-                elapsed = time.perf_counter() - t0
-                completed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
-                rm = write_run_artifacts(
-                    run_dir=run_dir,
-                    campaign_id=campaign_id,
-                    run_id=run_id,
-                    condition=run_name,
-                    seed=seed_value,
-                    cfg=cfg,
-                    status="completed",
-                    started_at=started_at,
-                    completed_at=completed_at,
-                    elapsed_seconds=elapsed,
-                    result=result,
-                    paired_run_id=source_ndl_run_id,
-                    source_ndl_run_id=source_ndl_run_id,
-                    evidence_tier=evidence_tier,
-                    stdout_text=out_buf.getvalue(),
-                    stderr_text=err_buf.getvalue(),
-                    source_git=current_git,
-                    rss_start_bytes=rss_start,
-                    shared_process_condition_index=cond_index,
-                )
-                run_manifests.append(rm)
-                update_campaign_manifest(
-                    campaign_dir=summary_root,
-                    campaign_id=campaign_id,
-                    config_path=archived_config,
-                    run_manifests=run_manifests,
-                    source_git=current_git,
-                    expected_run_ids=expected_run_ids,
-                    partial_seed_subset=partial_seed_subset,
-                )
-                completed_sizes[run_name] = [int(size) for size in result["model"].hidden_sizes]
-                completed_manifests[run_name] = rm
             except Exception as err:
                 elapsed = time.perf_counter() - t0
                 completed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
@@ -770,8 +860,46 @@ def run_from_config(
                     source_git=current_git,
                     expected_run_ids=expected_run_ids,
                     partial_seed_subset=partial_seed_subset,
+                    expected_config_sha256=pinned_config_sha256,
                 )
                 raise
+            else:
+                elapsed = time.perf_counter() - t0
+                completed_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+                rm = write_run_artifacts(
+                    run_dir=run_dir,
+                    campaign_id=campaign_id,
+                    run_id=run_id,
+                    condition=run_name,
+                    seed=seed_value,
+                    cfg=cfg,
+                    status="completed",
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    elapsed_seconds=elapsed,
+                    result=result,
+                    paired_run_id=source_ndl_run_id,
+                    source_ndl_run_id=source_ndl_run_id,
+                    evidence_tier=evidence_tier,
+                    stdout_text=out_buf.getvalue(),
+                    stderr_text=err_buf.getvalue(),
+                    source_git=current_git,
+                    rss_start_bytes=rss_start,
+                    shared_process_condition_index=cond_index,
+                )
+                run_manifests.append(rm)
+                update_campaign_manifest(
+                    campaign_dir=summary_root,
+                    campaign_id=campaign_id,
+                    config_path=archived_config,
+                    run_manifests=run_manifests,
+                    source_git=current_git,
+                    expected_run_ids=expected_run_ids,
+                    partial_seed_subset=partial_seed_subset,
+                    expected_config_sha256=pinned_config_sha256,
+                )
+                completed_sizes[run_name] = [int(size) for size in result["model"].hidden_sizes]
+                completed_manifests[run_name] = rm
             finally:
                 result = None
                 gc.collect()
