@@ -58,15 +58,15 @@ except ImportError:  # pragma: no cover - optional dependency
     mlflow = None
 
 
-def _parse_exact_int(value: Any, *, field: str, context: str) -> int:
-    if isinstance(value, (bool, float)) or value is None:
+def _parse_exact_int(value: Any, *, field: str, context: str, allow_str: bool = False) -> int:
+    if isinstance(value, bool) or value is None:
         raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}")
     if isinstance(value, int):
         return value
-    if isinstance(value, str):
+    if allow_str and isinstance(value, str):
         raw = value.strip()
-        if not raw:
-            raise ValueError(f"Blank integer value for field {field!r} in {context}")
+        if not raw or raw != value:
+            raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}")
         try:
             return int(raw)
         except ValueError as exc:
@@ -120,6 +120,7 @@ def _recover_resume_seeds(
             seed_part,
             field="seed",
             context=f"{summary_root}/campaign_manifest.json ({rid})",
+            allow_str=True,
         )
         if seed_int not in conds_by_seed:
             conds_by_seed[seed_int] = set()
@@ -520,7 +521,7 @@ def run_from_config(
     seeds: list[int] | None = None
     campaign_manifest_path = summary_root / "campaign_manifest.json"
     if resume and campaign_manifest_path.is_file():
-        existing_campaign = OmegaConf.to_container(OmegaConf.load(campaign_manifest_path), resolve=True)
+        existing_campaign = json.loads(campaign_manifest_path.read_text(encoding="utf-8"))
         if not isinstance(existing_campaign, dict):
             raise ValueError(
                 f"Cannot resume campaign in {summary_root}: "
@@ -574,6 +575,17 @@ def run_from_config(
             if sha256_file(claims_src) != sha256_file(archived_claims):
                 raise ValueError(
                     f"Cannot resume campaign in {summary_root}: claims.yaml hash changed."
+                )
+        if selected_seed is not None:
+            existing_partial = bool(existing_campaign.get("partial_seed_subset", False))
+            existing_expected = existing_campaign.get("expected_run_ids")
+            selected_expected = [f"{name}_seed_{selected_seed}" for name in run_names]
+            if not existing_partial or (
+                isinstance(existing_expected, list) and set(existing_expected) != set(selected_expected)
+            ):
+                raise ValueError(
+                    f"Cannot resume selected_seed={selected_seed} into campaign {summary_root}: "
+                    "existing campaign_manifest.json tracks a full or different campaign roster."
                 )
         if strategy == "random" and repetitions > 1:
             seeds = _recover_resume_seeds(
@@ -680,8 +692,12 @@ def run_from_config(
                         ]
 
             if resume and run_manifest_file.is_file():
-                cached_rm = OmegaConf.to_container(OmegaConf.load(run_manifest_file), resolve=True)
-                if isinstance(cached_rm, dict) and cached_rm.get("status") == "completed":
+                cached_rm = json.loads(run_manifest_file.read_text(encoding="utf-8"))
+                if not isinstance(cached_rm, dict):
+                    raise ValueError(
+                        f"Cannot resume {run_id}: {run_manifest_file.name} must be a JSON object."
+                    )
+                if cached_rm.get("status") == "completed":
                     if bool(current_git.get("git_dirty", False)) or bool(
                         cached_rm.get("git_dirty", False)
                     ):

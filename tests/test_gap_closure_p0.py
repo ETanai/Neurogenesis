@@ -1033,6 +1033,19 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
         )
     monkeypatch.setattr(rpc, "_compose_cfg", orig_compose)
 
+    # Non-object campaign manifests ("null", '"foo"', "[]") must fail on sequential resume
+    orig_cm_raw = cm_path.read_text(encoding="utf-8")
+    for raw_bad in ("null", '"foo"', "[]"):
+        cm_path.write_text(raw_bad, encoding="utf-8")
+        with pytest.raises(ValueError, match="must be a JSON object"):
+            run_from_config(
+                cfg_path,
+                output_dir=out_dir,
+                resume=True,
+                source_git={"git_commit": "commit_aaa", "git_dirty": False},
+            )
+    cm_path.write_text(orig_cm_raw, encoding="utf-8")
+
     # Verify clean resume skips execution completely
     monkeypatch.setattr(
         rpc,
@@ -2012,20 +2025,21 @@ def test_run_paper_config_random_seed_resume_preserves_frozen_roster(
     cm_partial = json.loads((out_dir / "campaign_manifest.json").read_text(encoding="utf-8"))
     assert cm_partial["expected_run_ids"] == ["cl_no_replay_seed_100", "cl_no_replay_seed_101"]
 
-    # Non-object campaign_manifest.json ("[]") must fail instead of falling through to seed generation
+    # Non-object campaign_manifest.json ("[]", "null", '"foo"') must fail instead of falling through to seed generation
     from utils.replication_artifacts import sha256_file
 
     orig_cfg_text = cfg_path.read_text(encoding="utf-8")
     orig_arch_bytes = (out_dir / "campaign_config.yaml").read_bytes()
     orig_cm_text = (out_dir / "campaign_manifest.json").read_text(encoding="utf-8")
-    (out_dir / "campaign_manifest.json").write_text("[]", encoding="utf-8")
-    with pytest.raises(ValueError, match="must be a JSON object"):
-        run_from_config(
-            cfg_path,
-            output_dir=out_dir,
-            resume=True,
-            source_git={"git_commit": "commit_rand", "git_dirty": False},
-        )
+    for raw_bad in ("[]", "null", '"foo"'):
+        (out_dir / "campaign_manifest.json").write_text(raw_bad, encoding="utf-8")
+        with pytest.raises(ValueError, match="must be a JSON object"):
+            run_from_config(
+                cfg_path,
+                output_dir=out_dir,
+                resume=True,
+                source_git={"git_commit": "commit_rand", "git_dirty": False},
+            )
 
     # Multi-rep random resume must still enforce exact integer seed.base even with matching digests
     bad_base_cfg = dict(cfg_data, seed={"base": 100.5, "strategy": "random"})
@@ -2070,6 +2084,19 @@ def test_run_paper_config_random_seed_resume_preserves_frozen_roster(
     assert cm_final["expected_run_ids"] == ["cl_no_replay_seed_100", "cl_no_replay_seed_101"]
     assert cm_final["counts"] == {"completed": 2, "failed": 0, "pending": 0, "total": 2}
     assert evaluate_campaign_test(out_dir).is_file()
+
+    # Cached selected_seed resume against a completed multi-seed campaign must reject without mutating manifest
+    cm_before = (out_dir / "campaign_manifest.json").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="Cannot resume selected_seed=100"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            selected_seed=100,
+            source_git={"git_commit": "commit_rand", "git_dirty": False},
+        )
+    assert (out_dir / "campaign_manifest.json").read_text(encoding="utf-8") == cm_before
+    assert evaluate_campaign_test(out_dir, overwrite=True).is_file()
 
 
 def test_single_rep_random_campaign_enforces_exact_int_seed_base(tmp_path: Path, patched_mnist):
@@ -2197,6 +2224,30 @@ def test_evaluate_campaign_test_uses_preflight_verified_artifacts_and_strict_fie
     run2_rm_path.write_text(json.dumps(rm_empty_widths), encoding="utf-8")
     with pytest.raises(ValueError, match="final_widths"):
         evaluate_campaign_test(out_dir, overwrite=True)
+
+    # Stringified integer values in manifest and checkpoint fields must fail even with valid hashes
+    for rm_field in ("final_widths", "class_order", "parameter_count"):
+        rm_str = json.loads(orig_run2_rm_text)
+        if isinstance(rm_str[rm_field], list):
+            rm_str[rm_field] = [str(v) for v in rm_str[rm_field]]
+        else:
+            rm_str[rm_field] = str(rm_str[rm_field])
+        run2_rm_path.write_text(json.dumps(rm_str), encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid integer"):
+            evaluate_campaign_test(out_dir, overwrite=True)
+    run2_rm_path.write_text(orig_run2_rm_text, encoding="utf-8")
+
+    for ckpt_field in ("hidden_sizes", "learned"):
+        ckpt_str = torch.load(ckpt2_path, map_location="cpu", weights_only=True)
+        ckpt_str[ckpt_field] = [str(v) for v in ckpt_str[ckpt_field]]
+        torch.save(ckpt_str, ckpt2_path)
+        rm_ckpt_str = json.loads(orig_run2_rm_text)
+        rm_ckpt_str["checkpoints"]["sha256"]["final"] = sha256_file(ckpt2_path)
+        run2_rm_path.write_text(json.dumps(rm_ckpt_str), encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid integer"):
+            evaluate_campaign_test(out_dir, overwrite=True)
+        ckpt2_path.write_bytes(orig_ckpt2_bytes)
+    run2_rm_path.write_text(orig_run2_rm_text, encoding="utf-8")
 
 
 def test_run_paper_config_summary_plotting_uses_archived_config(

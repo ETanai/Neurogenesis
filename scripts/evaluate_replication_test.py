@@ -51,19 +51,9 @@ FINAL_TEST_FIELDS = [
 
 
 def _parse_exact_int(value: Any, *, field: str, context: str) -> int:
-    if isinstance(value, (bool, float)) or value is None:
+    if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            raise ValueError(f"Blank integer value for field {field!r} in {context}")
-        try:
-            return int(raw)
-        except ValueError as exc:
-            raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}") from exc
-    raise ValueError(f"Invalid integer value {value!r} for field {field!r} in {context}")
+    return value
 
 
 def _load_and_verify_run_artifacts(
