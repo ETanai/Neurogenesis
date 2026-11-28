@@ -196,6 +196,7 @@ def _organic_growth_summary(
         for (run_id, class_id, _depth), loop_rows in loops_map.items():
             run_ids.add(run_id)
             validated_rows: list[tuple[int, int, int, int, int, bool, bool]] = []
+            seen_rounds: set[int] = set()
             for row in loop_rows:
                 try:
                     r_idx = int(str(row.get("round", "")).strip())
@@ -207,6 +208,16 @@ def _organic_growth_summary(
                     raise ValueError(
                         f"Malformed numeric growth field in growth_trajectory.csv for {run_id}: {exc}"
                     ) from exc
+                if r_idx < 0 or r_init < 0 or r_final < 0 or r_allowed < 0 or r_accepted < 0:
+                    raise ValueError(
+                        f"Negative numeric growth field in growth_trajectory.csv for {run_id}: {row!r}"
+                    )
+                if r_idx in seen_rounds:
+                    raise ValueError(
+                        f"Duplicate round index {r_idx} in growth_trajectory.csv for {run_id} "
+                        f"(class={class_id}, depth={_depth})"
+                    )
+                seen_rounds.add(r_idx)
                 r_unres = _parse_csv_bool(
                     row.get("unresolved_outliers"),
                     field="unresolved_outliers",

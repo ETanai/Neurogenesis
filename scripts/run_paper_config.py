@@ -416,6 +416,7 @@ def run_from_config(
     claims_rel = data.get("claims_file")
     claims_src = (REPO_ROOT / str(claims_rel)).resolve() if claims_rel else None
     archived_claims = summary_root / "claims.yaml"
+    archived_config = summary_root / "campaign_config.yaml"
 
     campaign_manifest_path = summary_root / "campaign_manifest.json"
     if resume and campaign_manifest_path.is_file():
@@ -436,6 +437,18 @@ def run_from_config(
                     f"Cannot resume campaign in {summary_root}: config hash changed "
                     f"({old_hash} != {cur_hash})."
                 )
+            if archived_config.is_file():
+                arch_hash = sha256_file(archived_config)
+                if old_hash and arch_hash and old_hash != arch_hash:
+                    raise ValueError(
+                        f"Cannot resume campaign in {summary_root}: archived campaign_config.yaml hash changed "
+                        f"({old_hash} != {arch_hash})."
+                    )
+                if cur_hash and arch_hash and cur_hash != arch_hash:
+                    raise ValueError(
+                        f"Cannot resume campaign in {summary_root}: archived campaign_config.yaml hash differs "
+                        f"from {config_path} ({arch_hash} != {cur_hash})."
+                    )
             old_commit = str(existing_campaign.get("git_commit", "") or "")
             if (
                 old_commit
@@ -461,6 +474,8 @@ def run_from_config(
 
     if claims_src and claims_src.is_file():
         shutil.copy2(claims_src, archived_claims)
+    if config_path.resolve() != archived_config.resolve():
+        shutil.copy2(config_path, archived_config)
 
     run_manifests: list[dict[str, Any]] = []
     process_run_index = 0
@@ -471,7 +486,7 @@ def run_from_config(
         for run_spec in runs
     ]
     partial_seed_subset = selected_seed is not None
-    live_splits_cache: dict[tuple[Any, ...], Any] = {}
+    live_splits_cache: dict[str, Any] = {}
 
     for rep_idx in range(repetitions):
         seed_value = seeds[rep_idx]
@@ -713,7 +728,7 @@ def run_from_config(
                 update_campaign_manifest(
                     campaign_dir=summary_root,
                     campaign_id=campaign_id,
-                    config_path=config_path,
+                    config_path=archived_config,
                     run_manifests=run_manifests,
                     source_git=current_git,
                     expected_run_ids=expected_run_ids,
@@ -750,7 +765,7 @@ def run_from_config(
                 update_campaign_manifest(
                     campaign_dir=summary_root,
                     campaign_id=campaign_id,
-                    config_path=config_path,
+                    config_path=archived_config,
                     run_manifests=run_manifests,
                     source_git=current_git,
                     expected_run_ids=expected_run_ids,

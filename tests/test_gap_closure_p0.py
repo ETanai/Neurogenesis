@@ -849,6 +849,26 @@ def test_analyze_campaign_computes_active_organic_growth_verdict(tmp_path: Path)
         w.writerow(_row("ndl_intrinsic_seed_100", 1, 2, 15, 8, 1, "outlier_quota_reached", False))
     with pytest.raises(ValueError, match="budget_exhausted"):
         analyze(campaign)
+    # Duplicate round index or negative count in a loop must fail
+    dup_row = _row("ndl_intrinsic_seed_100", 1, 1, 30, 15, 1, "outlier_quota_reached", False)
+    with primary_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_intrinsic_seed_100", 0, 0, 5, 5, 0, "outlier_quota_reached", False))
+        w.writerow(dup_row)
+        w.writerow(dup_row)
+    with pytest.raises(ValueError, match="Duplicate round index"):
+        analyze(campaign)
+
+    neg_row = _row("ndl_intrinsic_seed_100", 1, 1, 30, 15, 1, "outlier_quota_reached", False)
+    neg_row["final_outliers"] = "-1"
+    with primary_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GROWTH_TRAJECTORY_FIELDS)
+        w.writeheader()
+        w.writerow(_row("ndl_intrinsic_seed_100", 0, 0, 5, 5, 0, "outlier_quota_reached", False))
+        w.writerow(neg_row)
+    with pytest.raises(ValueError, match="Negative numeric growth field"):
+        analyze(campaign)
     primary_csv.write_text(primary_saved, encoding="utf-8")
 
     from scripts.analyze_replication_campaign import _organic_growth_summary
@@ -943,9 +963,11 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
             },
         )
 
-    # Matching campaign commit but stale run commit must also reject
+    # Matching campaign commit but stale run commit must also reject; verify archived campaign_config.yaml
     cm_path = out_dir / "campaign_manifest.json"
     cm = json.loads(cm_path.read_text(encoding="utf-8"))
+    assert cm["config_path"] == "campaign_config.yaml"
+    assert (out_dir / "campaign_config.yaml").is_file()
     cm["git_commit"] = "commit_bbb"
     cm_path.write_text(json.dumps(cm), encoding="utf-8")
     with pytest.raises(ValueError, match="cached git_commit commit_aaa"):
@@ -970,8 +992,7 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
             source_git={"git_commit": "commit_aaa", "git_dirty": False},
         )
 
-    # Restore resolved_config.yaml, change an effective override in cfg_path AND update
-    # campaign_manifest config_sha256 -> caught by effective config equivalence check
+    # Restore resolved_config.yaml; changing cfg_path + manifest SHA without matching archived YAML rejects
     from utils.replication_artifacts import sha256_file
 
     resolved.write_text(orig_resolved, encoding="utf-8")
@@ -980,7 +1001,7 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
     cfg_path.write_text(yaml.safe_dump(cfg_data_edited, sort_keys=False), encoding="utf-8")
     cm["config_sha256"] = sha256_file(cfg_path)
     cm_path.write_text(json.dumps(cm), encoding="utf-8")
-    with pytest.raises(ValueError, match="effective training configuration changed"):
+    with pytest.raises(ValueError, match="archived campaign_config.yaml hash"):
         run_from_config(
             cfg_path,
             output_dir=out_dir,
@@ -988,10 +1009,31 @@ def test_run_paper_config_resume_rejects_commit_and_config_mismatch(
             source_git={"git_commit": "commit_aaa", "git_dirty": False},
         )
 
-    # Restore original cfg_path and verify clean resume skips execution completely
+    # Restore cfg_path and simulate Hydra-default effective config drift via _compose_cfg
     cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
     cm["config_sha256"] = sha256_file(cfg_path)
     cm_path.write_text(json.dumps(cm), encoding="utf-8")
+    orig_compose = rpc._compose_cfg
+
+    def _drifted_compose(overrides):
+        drifted = orig_compose(overrides)
+        from omegaconf import open_dict
+
+        with open_dict(drifted):
+            drifted.training.base_lr = float(drifted.training.base_lr) * 2.0
+        return drifted
+
+    monkeypatch.setattr(rpc, "_compose_cfg", _drifted_compose)
+    with pytest.raises(ValueError, match="effective training configuration changed"):
+        run_from_config(
+            cfg_path,
+            output_dir=out_dir,
+            resume=True,
+            source_git={"git_commit": "commit_aaa", "git_dirty": False},
+        )
+    monkeypatch.setattr(rpc, "_compose_cfg", orig_compose)
+
+    # Verify clean resume skips execution completely
     monkeypatch.setattr(
         rpc,
         "run",
@@ -1185,6 +1227,41 @@ def test_evaluate_campaign_test_rejects_partial_campaign(
     local_cfg = out_dir / "campaign_config.yaml"
     local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
 
+    # 0) Relative --config path archives campaign_config.yaml and passes sealed test evaluation
+    with monkeypatch.context() as m_rel:
+        m_rel.chdir(tmp_path)
+        rel_cfg_dir = Path("config/paper")
+        rel_cfg_dir.mkdir(parents=True, exist_ok=True)
+        rel_cfg_path = rel_cfg_dir / "mini_rel.yaml"
+        rel_out = Path("artifacts/rel_campaign")
+        rel_cfg_data = {
+            "description": "Relative config sealed evaluation test",
+            "evidence_tier": "smoke",
+            "allow_unresolved_record": True,
+            "repetitions": 1,
+            "seed": {"base": 100, "strategy": "sequential"},
+            "mlflow": {
+                "run_name_prefix": "mini_rel",
+                "tracking_uri": f"sqlite:///{(tmp_path / 'rel_mlflow.db').as_posix()}",
+            },
+            "runs": [
+                {"name": "cl_no_replay", "description": "Cond A", "overrides": base_overrides},
+            ],
+        }
+        rel_cfg_path.write_text(yaml.safe_dump(rel_cfg_data, sort_keys=False), encoding="utf-8")
+        from scripts.run_paper_config import run_from_config
+
+        run_from_config(
+            rel_cfg_path,
+            output_dir=rel_out,
+            resume=False,
+            source_git={"git_commit": "commit_rel", "git_dirty": False},
+        )
+        rel_cm = json.loads((rel_out / "campaign_manifest.json").read_text(encoding="utf-8"))
+        assert rel_cm["config_path"] == "campaign_config.yaml"
+        assert (rel_out / "campaign_config.yaml").is_file()
+        assert evaluate_campaign_test(rel_out).is_file()
+
     # 1) Partial manifest produced with expected_run_ids / pending count must fail
     cm_partial = update_campaign_manifest(
         campaign_dir=out_dir,
@@ -1196,11 +1273,17 @@ def test_evaluate_campaign_test_rejects_partial_campaign(
     with pytest.raises(ValueError, match="incomplete or has failed runs"):
         evaluate_campaign_test(out_dir)
 
-    # Negative pending count must also fail
+    # Negative and non-integer pending counts must also fail
     cm_neg = dict(cm_partial)
     cm_neg["counts"] = {"completed": 1, "failed": 0, "pending": -1, "total": 1}
     (out_dir / "campaign_manifest.json").write_text(json.dumps(cm_neg), encoding="utf-8")
     with pytest.raises(ValueError, match="incomplete or has failed runs"):
+        evaluate_campaign_test(out_dir)
+
+    cm_float = dict(cm_partial)
+    cm_float["counts"] = {"completed": 1, "failed": 0, "pending": 0.5, "total": 1}
+    (out_dir / "campaign_manifest.json").write_text(json.dumps(cm_float), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid integer"):
         evaluate_campaign_test(out_dir)
 
     # 2) Even if expected_run_ids is omitted and counts.total=1, frozen config roster rejects it
@@ -1213,7 +1296,7 @@ def test_evaluate_campaign_test_rejects_partial_campaign(
     with pytest.raises(ValueError, match="incomplete against frozen config"):
         evaluate_campaign_test(out_dir)
 
-    # 3) Random-seed config with repetitions=2 and only 1 seed present must fail
+    # 3) Random-seed config with 4 runs (4 == 2*2) across 4 distinct seeds missing condition coverage must fail
     rand_cfg = dict(cfg_data)
     rand_cfg["repetitions"] = 2
     rand_cfg["seed"] = {"base": 100, "strategy": "random"}
@@ -1222,12 +1305,15 @@ def test_evaluate_campaign_test_rejects_partial_campaign(
         campaign_dir=out_dir,
         campaign_id="partial_eval",
         config_path=local_cfg,
-        run_manifests=[rm1],
+        run_manifests=[
+            dict(rm1, run_id=f"cl_no_replay_seed_{s}", condition="cl_no_replay", seed=s)
+            for s in (100, 101, 102, 103)
+        ],
     )
-    with pytest.raises(ValueError, match="incomplete against random-seed config"):
+    with pytest.raises(ValueError, match="incomplete seed/condition coverage"):
         evaluate_campaign_test(out_dir)
 
-    # 4) Missing referenced campaign config YAML must fail rather than skipping roster check
+    # 4) Missing or unhashed referenced campaign config YAML must fail rather than skipping roster check
     local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
     update_campaign_manifest(
         campaign_dir=out_dir,
@@ -1239,34 +1325,78 @@ def test_evaluate_campaign_test_rejects_partial_campaign(
     with pytest.raises(ValueError, match="Campaign config file referenced by manifest is missing"):
         evaluate_campaign_test(out_dir)
 
-    # 5) Preflight must reject copied/mismatched 2nd run BEFORE evaluating run 1 on test split
+    local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+    (out_dir / "campaign_manifest.json").write_text(
+        json.dumps(
+            {
+                "campaign_id": "partial_eval",
+                "config_path": "campaign_config.yaml",
+                "counts": {"completed": 1, "failed": 0, "pending": 0, "total": 1},
+                "runs": [
+                    {"run_id": rm1["run_id"], "condition": rm1["condition"], "seed": rm1["seed"], "status": "completed"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Campaign config SHA-256 missing or mismatch"):
+        evaluate_campaign_test(out_dir)
+
+    # 5) Preflight must reject copied/mismatched or mislabeled 2nd run BEFORE evaluating run 1 on test split
     eval_calls: list[Path] = []
     monkeypatch.setattr(
         eval_mod,
         "evaluate_run_on_test",
         lambda path, **kw: (eval_calls.append(path), [])[1],
     )
-    local_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
     run2_dir = out_dir / "cl_no_replay_b_seed_100"
     shutil.copytree(run1_dir, run2_dir)
     rm2_fake = dict(rm1, run_id="cl_no_replay_b_seed_100", condition="cl_no_replay_b")
-    (out_dir / "campaign_manifest.json").write_text(
-        json.dumps(
-            {
-                "campaign_id": "partial_eval",
-                "config_path": "campaign_config.yaml",
-                "config_sha256": sha256_file(local_cfg),
-                "counts": {"completed": 2, "failed": 0, "pending": 0, "total": 2},
-                "expected_run_ids": ["cl_no_replay_seed_100", "cl_no_replay_b_seed_100"],
-                "runs": [
-                    {"run_id": rm1["run_id"], "condition": rm1["condition"], "seed": rm1["seed"], "status": "completed"},
-                    {"run_id": rm2_fake["run_id"], "condition": rm2_fake["condition"], "seed": rm2_fake["seed"], "status": "completed"},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    base_cm = {
+        "campaign_id": "partial_eval",
+        "config_path": "campaign_config.yaml",
+        "config_sha256": sha256_file(local_cfg),
+        "counts": {"completed": 2, "failed": 0, "pending": 0, "total": 2},
+        "expected_run_ids": ["cl_no_replay_seed_100", "cl_no_replay_b_seed_100"],
+        "runs": [
+            {"run_id": rm1["run_id"], "condition": rm1["condition"], "seed": rm1["seed"], "status": "completed"},
+            {"run_id": rm2_fake["run_id"], "condition": rm2_fake["condition"], "seed": rm2_fake["seed"], "status": "completed"},
+        ],
+    }
+    (out_dir / "campaign_manifest.json").write_text(json.dumps(base_cm), encoding="utf-8")
     with pytest.raises(ValueError, match="Run identity mismatch"):
+        evaluate_campaign_test(out_dir)
+    assert eval_calls == []
+
+    # Mislabeled run matching run_manifest.json wrong condition/seed must still fail before evaluation
+    run2_rm = json.loads((run2_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    run2_rm["run_id"] = "cl_no_replay_b_seed_100"
+    run2_rm["condition"] = "cl_no_replay"
+    run2_rm["seed"] = 200
+    (run2_dir / "run_manifest.json").write_text(json.dumps(run2_rm), encoding="utf-8")
+    mislabeled_cm = dict(base_cm)
+    mislabeled_cm["runs"] = [
+        {"run_id": rm1["run_id"], "condition": rm1["condition"], "seed": rm1["seed"], "status": "completed"},
+        {"run_id": "cl_no_replay_b_seed_100", "condition": "cl_no_replay", "seed": 200, "status": "completed"},
+    ]
+    (out_dir / "campaign_manifest.json").write_text(json.dumps(mislabeled_cm), encoding="utf-8")
+    with pytest.raises(ValueError, match="Run identity mismatch"):
+        evaluate_campaign_test(out_dir)
+    assert eval_calls == []
+
+    # Omitting condition, seed, or campaign_id must also fail preflight before evaluation
+    for bad_key in ("condition", "seed"):
+        omitted_cm = json.loads(json.dumps(base_cm))
+        del omitted_cm["runs"][1][bad_key]
+        (out_dir / "campaign_manifest.json").write_text(json.dumps(omitted_cm), encoding="utf-8")
+        with pytest.raises(ValueError):
+            evaluate_campaign_test(out_dir)
+        assert eval_calls == []
+
+    no_camp_id_cm = json.loads(json.dumps(base_cm))
+    no_camp_id_cm["campaign_id"] = ""
+    (out_dir / "campaign_manifest.json").write_text(json.dumps(no_camp_id_cm), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required campaign_id"):
         evaluate_campaign_test(out_dir)
     assert eval_calls == []
 
@@ -1627,10 +1757,10 @@ def test_run_from_config_resets_cuda_peak_memory_between_conditions(
     assert cpu_m0["peak_cuda_allocated_bytes"] is None
     assert cpu_m0["peak_cuda_reserved_bytes"] is None
 
-    # 2) Auto/CUDA-targeted run must reset peak stats and flush cache between conditions
+    # 2) Auto/CUDA-targeted run must reset peak stats and flush cache between conditions (pre + post per run = 4)
     run_from_config(cfg_path, output_dir=out_cuda, resume=False, device="auto")
     assert reset_calls == [(0,), (0,)]
-    assert len(empty_cache_calls) >= 2
+    assert len(empty_cache_calls) == 4
     m0 = json.loads((out_cuda / "cl_no_replay_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
     m1 = json.loads((out_cuda / "cl_no_replay_b_seed_100" / "resource_metrics.json").read_text(encoding="utf-8"))
     assert m0["peak_cuda_allocated_bytes"] == 1111
