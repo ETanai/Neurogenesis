@@ -1,9 +1,9 @@
-description: "Frozen 10-seed MNIST factorial confirmation with exact dynamic NDL-to-CL capacity matching and isolated train/val/test splits."
+description: "Locked 10-seed MNIST factorial confirmation (seeds 200-209) using the Phase B emergent ndl_ir_opt_ep10 configuration and exact dynamic NDL-to-CL capacity matching on isolated train/val/test splits."
 evidence_tier: confirmatory
 allow_unresolved_record: true
 repetitions: 10
 seed:
-  base: 100
+  base: 200
   strategy: sequential
 
 claims_file: config/paper/claims.yaml
@@ -14,7 +14,7 @@ mlflow:
 
 runs:
   - name: ndl_dataset_oracle
-    description: "NDL + original-data oracle replay."
+    description: "NDL + original-data oracle replay (locked Phase B ndl_ir_opt_ep10 config)."
     overrides:
       - data=mnist
       - data.validation_fraction=0.1
@@ -32,9 +32,7 @@ runs:
       - training.denoising_std=0.0
       - training.pretrain_finetune_epochs=0
       - experiment.threshold.percentile=0.985
-      - experiment.threshold.refresh_before_class=true
-      - experiment.threshold.refresh_samples_per_class=1024
-      - experiment.threshold.refresh_source=dataset
+      - experiment.threshold.refresh_before_class=false
       - experiment.regime=ndl_ir
       - replay.enabled=true
       - replay.mode=dataset
@@ -43,6 +41,9 @@ runs:
       - neurogenesis.thresholds=null
       - neurogenesis.objective_mode=paper_level_ae
       - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
       - neurogenesis.early_stop=null
       - neurogenesis.shape_pressure_mode=none
       - neurogenesis.max_outlier_fraction=0.1
@@ -50,17 +51,23 @@ runs:
       - neurogenesis.plasticity_epochs=3
       - neurogenesis.stability_epochs=11
       - neurogenesis.next_layer_epochs=3
-      - neurogenesis.plasticity_decoder_lr_ratio=0.01
-      - neurogenesis.stability_lr_ratio=0.01
-      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.plasticity_decoder_lr_ratio=0.050
+      - neurogenesis.stability_lr_ratio=0.045
+      - neurogenesis.next_layer_lr_ratio=0.045
       - neurogenesis.stability_replay_mode=paper
       - neurogenesis.stability_replay_per_class_ratio=1.0
       - neurogenesis.stability_schedule=mixed
       - neurogenesis.growth_mode=absolute
       - neurogenesis.absolute_new_nodes=1
       - neurogenesis.factor_new_nodes=0.01
-      - neurogenesis.max_nodes_per_class=[4,5,2,3]
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
       - neurogenesis.max_nodes_stream=null
+      - neurogenesis.global_coupling.enabled=true
+      - neurogenesis.global_coupling.trigger=after_class
+      - neurogenesis.global_coupling.epochs=10
+      - neurogenesis.global_coupling.lr_ratio=0.123
+      - neurogenesis.global_coupling.scope=all
+      - neurogenesis.global_coupling.replay=stability
   - name: cl_dataset_oracle
     description: "Exact endpoint-capacity-matched CL + original-data oracle replay."
     control_size_from: ndl_dataset_oracle
@@ -88,7 +95,7 @@ runs:
       - replay.sampling_mode=paper
       - replay.per_class_batch_ratio=1.0
   - name: ndl_intrinsic
-    description: "NDL + full-covariance Gaussian intrinsic replay (primary paper condition)."
+    description: "NDL + full-covariance Gaussian intrinsic replay (locked Phase B ndl_ir_opt_ep10 config; primary claim)."
     overrides:
       - data=mnist
       - data.validation_fraction=0.1
@@ -106,9 +113,7 @@ runs:
       - training.denoising_std=0.0
       - training.pretrain_finetune_epochs=0
       - experiment.threshold.percentile=0.985
-      - experiment.threshold.refresh_before_class=true
-      - experiment.threshold.refresh_samples_per_class=1024
-      - experiment.threshold.refresh_source=replay
+      - experiment.threshold.refresh_before_class=false
       - experiment.regime=ndl_ir
       - replay.enabled=true
       - replay.mode=intrinsic
@@ -119,6 +124,9 @@ runs:
       - neurogenesis.thresholds=null
       - neurogenesis.objective_mode=paper_level_ae
       - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
       - neurogenesis.early_stop=null
       - neurogenesis.shape_pressure_mode=none
       - neurogenesis.max_outlier_fraction=0.1
@@ -126,17 +134,23 @@ runs:
       - neurogenesis.plasticity_epochs=3
       - neurogenesis.stability_epochs=11
       - neurogenesis.next_layer_epochs=3
-      - neurogenesis.plasticity_decoder_lr_ratio=0.01
-      - neurogenesis.stability_lr_ratio=0.01
-      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.plasticity_decoder_lr_ratio=0.050
+      - neurogenesis.stability_lr_ratio=0.045
+      - neurogenesis.next_layer_lr_ratio=0.045
       - neurogenesis.stability_replay_mode=paper
       - neurogenesis.stability_replay_per_class_ratio=1.0
       - neurogenesis.stability_schedule=mixed
       - neurogenesis.growth_mode=absolute
       - neurogenesis.absolute_new_nodes=1
       - neurogenesis.factor_new_nodes=0.01
-      - neurogenesis.max_nodes_per_class=[4,5,2,3]
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
       - neurogenesis.max_nodes_stream=null
+      - neurogenesis.global_coupling.enabled=true
+      - neurogenesis.global_coupling.trigger=after_class
+      - neurogenesis.global_coupling.epochs=10
+      - neurogenesis.global_coupling.lr_ratio=0.123
+      - neurogenesis.global_coupling.scope=all
+      - neurogenesis.global_coupling.replay=stability
   - name: cl_intrinsic
     description: "Exact endpoint-capacity-matched CL + full-covariance Gaussian intrinsic replay."
     control_size_from: ndl_intrinsic
@@ -166,7 +180,7 @@ runs:
       - replay.sampling_mode=paper
       - replay.per_class_batch_ratio=1.0
   - name: ndl_no_replay
-    description: "NDL without replay."
+    description: "NDL without replay (emergent growth & Phase B local LR config; global coupling disabled with replay=false)."
     overrides:
       - data=mnist
       - data.validation_fraction=0.1
@@ -184,14 +198,15 @@ runs:
       - training.denoising_std=0.0
       - training.pretrain_finetune_epochs=0
       - experiment.threshold.percentile=0.985
-      - experiment.threshold.refresh_before_class=true
-      - experiment.threshold.refresh_samples_per_class=1024
-      - experiment.threshold.refresh_source=dataset
+      - experiment.threshold.refresh_before_class=false
       - experiment.regime=ndl
       - replay.enabled=false
       - neurogenesis.thresholds=null
       - neurogenesis.objective_mode=paper_level_ae
       - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
       - neurogenesis.early_stop=null
       - neurogenesis.shape_pressure_mode=none
       - neurogenesis.max_outlier_fraction=0.1
@@ -199,17 +214,18 @@ runs:
       - neurogenesis.plasticity_epochs=3
       - neurogenesis.stability_epochs=11
       - neurogenesis.next_layer_epochs=3
-      - neurogenesis.plasticity_decoder_lr_ratio=0.01
-      - neurogenesis.stability_lr_ratio=0.01
-      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.plasticity_decoder_lr_ratio=0.050
+      - neurogenesis.stability_lr_ratio=0.045
+      - neurogenesis.next_layer_lr_ratio=0.045
       - neurogenesis.stability_replay_mode=paper
       - neurogenesis.stability_replay_per_class_ratio=1.0
       - neurogenesis.stability_schedule=mixed
       - neurogenesis.growth_mode=absolute
       - neurogenesis.absolute_new_nodes=1
       - neurogenesis.factor_new_nodes=0.01
-      - neurogenesis.max_nodes_per_class=[4,5,2,3]
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
       - neurogenesis.max_nodes_stream=null
+      - neurogenesis.global_coupling.enabled=false
   - name: cl_no_replay
     description: "Exact endpoint-capacity-matched CL without replay."
     control_size_from: ndl_no_replay

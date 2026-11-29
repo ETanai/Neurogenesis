@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import tempfile
 from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any, Mapping
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -33,8 +35,44 @@ if TYPE_CHECKING:
     from gpu_router.worker.context import TrialContext
 
 DEFAULT_CONFIG = "config/paper/mnist_smoke.yaml"
+DEFAULT_MLFLOW_DB = (REPO_ROOT / "mlflow.db").resolve()
+DEFAULT_MLFLOW_ARTIFACT_ROOT = (REPO_ROOT / "mlartifacts").resolve()
 ARCHIVE_NAME = "campaign.tar.gz"
 CHECKPOINT_ARTIFACT = f"checkpoints/campaign/{ARCHIVE_NAME}"
+
+
+def resolve_mlflow_config(
+    tracking_uri: str | None = None,
+    artifact_root: Path | str | None = None,
+) -> tuple[str, str | None]:
+    """Resolve the shared MLflow SQLite tracking URI and artifact root."""
+    explicit_uri = str(tracking_uri).strip() if tracking_uri is not None else ""
+    env_uri = os.environ.get("MLFLOW_TRACKING_URI", "").strip()
+    if explicit_uri:
+        resolved_uri = explicit_uri
+    elif env_uri:
+        resolved_uri = env_uri
+    else:
+        DEFAULT_MLFLOW_DB.parent.mkdir(parents=True, exist_ok=True)
+        resolved_uri = f"sqlite:///{DEFAULT_MLFLOW_DB.as_posix()}"
+
+    if artifact_root is not None and str(artifact_root).strip():
+        raw_art = str(artifact_root).strip()
+        parsed_art = urlparse(raw_art)
+        has_uri_scheme = bool(parsed_art.scheme) and not (
+            len(parsed_art.scheme) == 1 and parsed_art.scheme.isalpha()
+        )
+        if has_uri_scheme:
+            return resolved_uri, raw_art
+        resolved_art = Path(raw_art).expanduser().resolve()
+        resolved_art.mkdir(parents=True, exist_ok=True)
+        return resolved_uri, str(resolved_art)
+
+    if urlparse(resolved_uri).scheme.lower() in {"http", "https"}:
+        return resolved_uri, None
+
+    DEFAULT_MLFLOW_ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
+    return resolved_uri, str(DEFAULT_MLFLOW_ARTIFACT_ROOT)
 
 
 def _validation_metrics(
@@ -218,6 +256,19 @@ def _find_campaign_archive(client: Any, run_id: str) -> str:
     return matches[0]
 
 
+def _resolve_study_run_id(output: Path, metadata: Mapping[str, Any]) -> str | None:
+    study_run_id = metadata.get("study_run_id") or metadata.get("parent_run_id")
+    if study_run_id:
+        return str(study_run_id)
+    summary_path = output / "router_summary.json"
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        fallback = summary.get("summary_run_id") or summary.get("parent_run_id")
+        if fallback:
+            return str(fallback)
+    return None
+
+
 def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Path:
     from mlflow import MlflowClient
 
@@ -225,10 +276,17 @@ def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Pat
     experiment = client.get_experiment_by_name(metadata["experiment"])
     if experiment is None:
         raise ValueError(f"Missing MLflow experiment {metadata['experiment']}")
+    study_run_id = _resolve_study_run_id(output, metadata)
     completed: dict[int, str] = {}
     for run in client.search_runs([experiment.experiment_id], max_results=1000):
         if run.data.tags.get("gpu_router.role") != "trial" or run.info.status != "FINISHED":
             continue
+        if study_run_id is not None:
+            run_study_id = run.data.tags.get("gpu_router.study_run_id") or run.data.tags.get(
+                "mlflow.parentRunId"
+            )
+            if run_study_id != study_run_id:
+                continue
         seed = int(run.data.params["seed"])
         if seed in completed:
             raise ValueError(f"Multiple completed GPU Router trials for seed {seed}")
@@ -358,7 +416,10 @@ def submit(args: argparse.Namespace) -> Path:
             or sha256_file(claims_path) != sha256_file(REPO_ROOT / str(spec.claims_file))
         ):
             raise ValueError("Commit the campaign config and claims before submission")
-        tracking_uri = f"sqlite:///{output / 'mlflow.db'}"
+        tracking_uri, artifact_location = resolve_mlflow_config(
+            getattr(args, "tracking_uri", None),
+            getattr(args, "artifact_root", None),
+        )
         metadata = {
             "campaign_id": config_path.stem,
             "commit": revision,
@@ -368,6 +429,7 @@ def submit(args: argparse.Namespace) -> Path:
             "conditions": [str(run.name) for run in spec.runs],
             "seeds": seeds,
             "tracking_uri": tracking_uri,
+            "artifact_root": artifact_location,
             "experiment": config_path.stem,
             "provider": args.provider,
         }
@@ -414,7 +476,10 @@ def submit(args: argparse.Namespace) -> Path:
             mlflow_experiment=metadata["experiment"],
             mlflow_unique_experiment=False,
             mlflow_tracking_uri=tracking_uri,
-            artifact_location=str(output / "mlflow_artifacts"),
+            artifact_location=artifact_location,
+            dashboard=bool(getattr(args, "ui", True)),
+            dashboard_host=str(getattr(args, "ui_host", "127.0.0.1")),
+            dashboard_port=getattr(args, "ui_port", None),
             state_db_path=output / "router_state.db",
         )
         study = optuna.create_study(
@@ -436,11 +501,20 @@ def submit(args: argparse.Namespace) -> Path:
         job_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         summary = pool.optimize(study, "scripts.run_gpu_router_campaign:train_seed", len(seeds), trial_params)
         (output / "router_summary.json").write_text(summary.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        metadata.update(
+            {
+                "study_run_id": summary.summary_run_id or summary.parent_run_id,
+                "cluster_run_id": summary.cluster_run_id,
+                "experiment": summary.mlflow_experiment_name or metadata["experiment"],
+                "dashboard_url": summary.dashboard_url,
+            }
+        )
+        job_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         logging.info("GPU Router result: %s", summary)
     return collect(output, metadata, config_path)
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -453,7 +527,17 @@ def main() -> None:
     parser.add_argument("--max-dph", type=float, default=0.40)
     parser.add_argument("--max-budget", type=float, default=3.0)
     parser.add_argument("--minutes", type=int, default=45)
+    parser.add_argument("--tracking-uri", default=None, help="Shared MLflow tracking URI (defaults to repo mlflow.db)")
+    parser.add_argument("--artifact-root", default=None, help="Shared MLflow artifact root (defaults to repo mlartifacts)")
+    parser.add_argument("--ui", action=argparse.BooleanOptionalAction, default=True, help="Auto-start or reuse detached MLflow UI")
+    parser.add_argument("--ui-host", default="127.0.0.1")
+    parser.add_argument("--ui-port", type=int, default=None)
     parser.add_argument("--collect-only", action="store_true")
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
     if min(args.workers, args.cpu_threads, args.minutes, args.max_dph, args.max_budget) <= 0:
         parser.error("Worker, thread, runtime, rate, and budget limits must be positive")

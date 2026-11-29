@@ -1,0 +1,449 @@
+description: "Wave 1 post-fix original-data (dataset oracle) NDL mechanism ablation across 2 seeds (100, 101)."
+evidence_tier: exploratory
+allow_unresolved_record: true
+repetitions: 2
+seed:
+  base: 100
+  strategy: sequential
+
+claims_file: config/paper/claims.yaml
+
+mlflow:
+  experiment_name: neurogenesis-paper-mnist-oracle-ablation-w1
+  run_name_prefix: mnist_oracle_w1
+
+runs:
+  - name: ndl_oracle_conf_fixed
+    description: "Fixed codebase with confirmation dataset-oracle hyperparameters."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=true
+      - experiment.threshold.refresh_samples_per_class=1024
+      - experiment.threshold.refresh_source=dataset
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=decoder_ratio
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[4,5,2,3]
+      - neurogenesis.max_nodes_stream=null
+
+  - name: ndl_oracle_emergent_base
+    description: "Emergent base oracle protocol (no threshold refresh, full_lr new decoder, frozen pre-growth stability replay, cap 20/class)."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=false
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
+      - neurogenesis.max_nodes_stream=null
+
+  - name: cl_oracle_emergent_matched
+    description: "Exact endpoint-capacity-matched CL + original-data oracle replay."
+    control_size_from: ndl_oracle_emergent_base
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - training.incremental_epochs=3
+      - experiment.threshold.percentile=0.985
+      - experiment.regime=cl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+
+  - name: ndl_oracle_decoder_ratio_lr
+    description: "Single-factor ablation: plasticity_new_decoder_lr_mode=decoder_ratio."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=false
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=decoder_ratio
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
+      - neurogenesis.max_nodes_stream=null
+
+  - name: ndl_oracle_small_dec_init
+    description: "Single-factor ablation: new_decoder_column_init_scale=0.1."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=false
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=0.1
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
+      - neurogenesis.max_nodes_stream=null
+
+  - name: ndl_oracle_longer_phases
+    description: "Single-factor ablation: longer phase budgets (plasticity=10, stability=20, next_layer=10)."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=false
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=10
+      - neurogenesis.stability_epochs=20
+      - neurogenesis.next_layer_epochs=10
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
+      - neurogenesis.max_nodes_stream=null
+
+  - name: ndl_oracle_higher_lr_ratios
+    description: "Single-factor ablation: higher consolidation/decoder LR ratios (0.05)."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=false
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.05
+      - neurogenesis.stability_lr_ratio=0.05
+      - neurogenesis.next_layer_lr_ratio=0.05
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
+      - neurogenesis.max_nodes_stream=null
+
+  - name: ndl_oracle_next_layer_broad
+    description: "Single-factor ablation: next_layer_optimization=broad."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=false
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=broad
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
+      - neurogenesis.max_nodes_stream=null
+
+  - name: ndl_oracle_global_coupling
+    description: "Single-factor ablation: post-class global coupling (epochs=3, lr_ratio=0.05, scope=all, replay=stability)."
+    overrides:
+      - data=mnist
+      - data.validation_fraction=0.1
+      - data.split_seed=20260819
+      - data.test_during_training=false
+      - experiment=mnist_incremental
+      - experiment.base_classes=[1,7]
+      - experiment.incremental_classes=[0,2,3,4,5,6,8,9]
+      - model.activation=sigmoid
+      - model.activation_latent=identity
+      - training.base_lr=0.001
+      - training.pretrain_epochs=50
+      - training.pretrain_mode=stacked_denoising
+      - training.denoising_dropout=0.1
+      - training.denoising_std=0.0
+      - training.pretrain_finetune_epochs=0
+      - experiment.threshold.percentile=0.985
+      - experiment.threshold.refresh_before_class=false
+      - experiment.regime=ndl_ir
+      - replay.enabled=true
+      - replay.mode=dataset
+      - replay.sampling_mode=paper
+      - replay.per_class_batch_ratio=1.0
+      - neurogenesis.thresholds=null
+      - neurogenesis.objective_mode=paper_level_ae
+      - neurogenesis.next_layer_optimization=paper_columns
+      - neurogenesis.plasticity_new_decoder_lr_mode=full_lr
+      - neurogenesis.stability_replay_source=frozen_pre_growth
+      - neurogenesis.new_decoder_column_init_scale=1.0
+      - neurogenesis.early_stop=null
+      - neurogenesis.shape_pressure_mode=none
+      - neurogenesis.max_outlier_fraction=0.1
+      - neurogenesis.unresolved_outlier_action=record
+      - neurogenesis.plasticity_epochs=3
+      - neurogenesis.stability_epochs=11
+      - neurogenesis.next_layer_epochs=3
+      - neurogenesis.plasticity_decoder_lr_ratio=0.01
+      - neurogenesis.stability_lr_ratio=0.01
+      - neurogenesis.next_layer_lr_ratio=0.01
+      - neurogenesis.stability_replay_mode=paper
+      - neurogenesis.stability_replay_per_class_ratio=1.0
+      - neurogenesis.stability_schedule=mixed
+      - neurogenesis.growth_mode=absolute
+      - neurogenesis.absolute_new_nodes=1
+      - neurogenesis.factor_new_nodes=0.01
+      - neurogenesis.max_nodes_per_class=[20,20,20,20]
+      - neurogenesis.max_nodes_stream=null
+      - neurogenesis.global_coupling.enabled=true
+      - neurogenesis.global_coupling.trigger=after_class
+      - neurogenesis.global_coupling.epochs=3
+      - neurogenesis.global_coupling.lr_ratio=0.05
+      - neurogenesis.global_coupling.scope=all
+      - neurogenesis.global_coupling.replay=stability

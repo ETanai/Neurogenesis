@@ -223,6 +223,11 @@ def test_mnist_paper_configs_dataset_oracle_uses_replay_regimes(filename):
 
 
 def test_mnist_confirmation_matches_frozen_confirmatory_candidate():
+    data = OmegaConf.to_container(
+        OmegaConf.load(PAPER_DIR / "mnist_confirmation.yaml"), resolve=True
+    )
+    assert data["seed"] == {"base": 200, "strategy": "sequential"}
+    assert data["repetitions"] == 10
     runs = dict(_resolved_runs("mnist_confirmation.yaml"))
     assert set(runs) == {
         "ndl_dataset_oracle",
@@ -242,22 +247,37 @@ def test_mnist_confirmation_matches_frozen_confirmatory_candidate():
         assert list(cfg.experiment.base_classes) == [1, 7]
         assert list(cfg.experiment.incremental_classes) == [0, 2, 3, 4, 5, 6, 8, 9]
         if run_name.startswith("ndl_"):
+            assert cfg.experiment.threshold.refresh_before_class is False
             assert cfg.neurogenesis.plasticity_epochs == 3
             assert cfg.neurogenesis.stability_epochs == 11
             assert cfg.neurogenesis.next_layer_epochs == 3
             assert cfg.neurogenesis.growth_mode == "absolute"
             assert cfg.neurogenesis.absolute_new_nodes == 1
-            assert list(cfg.neurogenesis.max_nodes_per_class) == [4, 5, 2, 3]
+            assert list(cfg.neurogenesis.max_nodes_per_class) == [20, 20, 20, 20]
+            assert cfg.neurogenesis.max_nodes_stream is None
+            assert cfg.neurogenesis.plasticity_new_decoder_lr_mode == "full_lr"
+            assert cfg.neurogenesis.stability_replay_source == "frozen_pre_growth"
+            assert cfg.neurogenesis.new_decoder_column_init_scale == pytest.approx(1.0)
+            assert cfg.neurogenesis.plasticity_decoder_lr_ratio == pytest.approx(0.050)
+            assert cfg.neurogenesis.stability_lr_ratio == pytest.approx(0.045)
+            assert cfg.neurogenesis.next_layer_lr_ratio == pytest.approx(0.045)
             assert cfg.neurogenesis.stability_replay_mode == "paper"
-            assert cfg.experiment.threshold.refresh_before_class is True
         else:
             assert cfg.training.incremental_epochs == 3
         if cfg.replay.enabled:
             assert cfg.replay.sampling_mode == "paper"
 
-    assert runs["ndl_intrinsic"].experiment.threshold.refresh_source == "replay"
-    assert runs["ndl_dataset_oracle"].experiment.threshold.refresh_source == "dataset"
-    assert runs["ndl_no_replay"].experiment.threshold.refresh_source == "dataset"
+    for replay_ndl in ("ndl_dataset_oracle", "ndl_intrinsic"):
+        gc = runs[replay_ndl].neurogenesis.global_coupling
+        assert gc.enabled is True
+        assert gc.trigger == "after_class"
+        assert gc.epochs == 10
+        assert gc.lr_ratio == pytest.approx(0.123)
+        assert gc.scope == "all"
+        assert gc.replay == "stability"
+
+    assert runs["ndl_no_replay"].replay.enabled is False
+    assert runs["ndl_no_replay"].neurogenesis.global_coupling.enabled is False
 
 
 def test_mnist_emergent_validation_uses_fixed_base_thresholds_and_loose_caps():
