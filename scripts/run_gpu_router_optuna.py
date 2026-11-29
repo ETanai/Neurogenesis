@@ -25,6 +25,7 @@ SRC_ROOT = ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from scripts.run_gpu_router_campaign import resolve_mlflow_config
 from scripts.run_paper_config import REPO_ROOT, _compose_cfg, _validate_paper_run, run_from_config
 from utils.replication_artifacts import sha256_file, training_source_sha256
 
@@ -449,16 +450,21 @@ def submit(args: argparse.Namespace) -> Path:
         if not (dataset / "MNIST" / "raw").is_dir():
             raise FileNotFoundError(f"MNIST cache is missing from {dataset}")
 
-        tracking_uri = f"sqlite:///{output / 'mlflow.db'}"
+        experiment_name = str(getattr(args, "experiment_name", EXPERIMENT_NAME) or EXPERIMENT_NAME)
+        tracking_uri, artifact_location = resolve_mlflow_config(
+            getattr(args, "tracking_uri", None),
+            getattr(args, "artifact_root", None),
+        )
         extra_params = {
             "seed": int(args.seed),
-            "campaign_id": EXPERIMENT_NAME,
+            "campaign_id": experiment_name,
             "commit": revision,
             "source_sha256": source_sha,
             "require_cuda": cloud,
         }
         metadata = {
-            "campaign_id": EXPERIMENT_NAME,
+            "campaign_id": experiment_name,
+            "experiment": experiment_name,
             "commit": revision,
             "source_sha256": source_sha,
             "seed": int(args.seed),
@@ -466,9 +472,11 @@ def submit(args: argparse.Namespace) -> Path:
             "workers": int(workers),
             "provider": args.provider,
             "tracking_uri": tracking_uri,
+            "artifact_root": artifact_location,
             "optuna_db": optuna_db,
         }
-        (output / "router_job.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        job_path = output / "router_job.json"
+        job_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
         provider = (
             VastAIProvider(ssh_key_path=str(args.ssh_key.expanduser()))
@@ -509,10 +517,13 @@ def submit(args: argparse.Namespace) -> Path:
             ),
             max_workers=workers,
             top_k_checkpoints=3,
-            mlflow_experiment=EXPERIMENT_NAME,
+            mlflow_experiment=experiment_name,
             mlflow_unique_experiment=False,
             mlflow_tracking_uri=tracking_uri,
-            artifact_location=str(output / "mlflow_artifacts"),
+            artifact_location=artifact_location,
+            dashboard=bool(getattr(args, "ui", True)),
+            dashboard_host=str(getattr(args, "ui_host", "127.0.0.1")),
+            dashboard_port=getattr(args, "ui_port", None),
             state_db_path=output / "router_state.db",
         )
 
@@ -526,14 +537,24 @@ def submit(args: argparse.Namespace) -> Path:
             trial_params,
         )
         (output / "router_summary.json").write_text(summary.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        metadata.update(
+            {
+                "study_run_id": summary.summary_run_id or summary.parent_run_id,
+                "cluster_run_id": summary.cluster_run_id,
+                "experiment": summary.mlflow_experiment_name or experiment_name,
+                "dashboard_url": summary.dashboard_url,
+            }
+        )
+        job_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         _export_trials_json(study, output / "optuna_trials.json")
         logging.info("GPU Router Optuna summary: %s", summary)
     return output / "optuna_trials.json"
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--experiment-name", default=EXPERIMENT_NAME)
     parser.add_argument("--provider", choices=("local", "vastai"), default="local")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--n-trials", type=int, default=20)
@@ -546,7 +567,17 @@ def main() -> None:
     parser.add_argument("--min-inet-down", type=float, default=200.0)
     parser.add_argument("--max-budget", type=float, default=5.0)
     parser.add_argument("--minutes", type=int, default=95)
+    parser.add_argument("--tracking-uri", default=None, help="Shared MLflow tracking URI (defaults to repo mlflow.db)")
+    parser.add_argument("--artifact-root", default=None, help="Shared MLflow artifact root (defaults to repo mlartifacts)")
+    parser.add_argument("--ui", action=argparse.BooleanOptionalAction, default=True, help="Auto-start or reuse detached MLflow UI")
+    parser.add_argument("--ui-host", default="127.0.0.1")
+    parser.add_argument("--ui-port", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
     if min(args.workers, args.n_trials, args.cpu_threads, args.minutes, args.max_dph, args.max_budget) <= 0:
         parser.error("Worker, trial, thread, runtime, rate, and budget limits must be positive")
