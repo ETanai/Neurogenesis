@@ -8,7 +8,21 @@ import torch
 from omegaconf import OmegaConf
 from PIL import Image
 
-from scripts.run_experiments import run
+from scripts.run_experiments import _dataloader, run
+
+
+def test_cuda_evaluation_loaders_do_not_combine_pinning_and_persistent_workers(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    dataset = torch.utils.data.TensorDataset(torch.zeros(8, 1))
+
+    parallel = _dataloader(dataset, batch_size=4, num_workers=4, shuffle=False)
+    assert parallel.num_workers == 4
+    assert parallel.persistent_workers
+    assert not parallel.pin_memory
+
+    serial = _dataloader(dataset, batch_size=4, num_workers=0, shuffle=False)
+    assert not serial.persistent_workers
+    assert serial.pin_memory
 
 
 def make_toy_cfg():
