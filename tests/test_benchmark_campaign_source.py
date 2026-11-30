@@ -73,25 +73,25 @@ def test_find_campaign_archive_handles_prefixed_and_exact_names():
         ("checkpoints/campaign/notes.txt", False),
         ("checkpoints/campaign/1b0d323bf2_campaign.tar.gz", False),
     ])
-    assert router_campaign._find_campaign_archive(prefixed, "run1") == (
+    assert router_campaign._find_campaign_archive_parts(prefixed, "run1") == [
         "checkpoints/campaign/1b0d323bf2_campaign.tar.gz"
-    )
+    ]
 
     exact = _StubClient([("checkpoints/campaign/campaign.tar.gz", False)])
-    assert router_campaign._find_campaign_archive(exact, "run1") == (
+    assert router_campaign._find_campaign_archive_parts(exact, "run1") == [
         "checkpoints/campaign/campaign.tar.gz"
-    )
+    ]
 
     missing = _StubClient([("checkpoints/campaign/1b0d323bf2_other.tar.gz", False)])
-    with pytest.raises(ValueError, match="Expected one campaign.tar.gz"):
-        router_campaign._find_campaign_archive(missing, "run1")
+    with pytest.raises(ValueError, match="Missing"):
+        router_campaign._find_campaign_archive_parts(missing, "run1")
 
     ambiguous = _StubClient([
         ("checkpoints/campaign/aaaa_campaign.tar.gz", False),
         ("checkpoints/campaign/bbbb_campaign.tar.gz", False),
     ])
-    with pytest.raises(ValueError, match="Expected one campaign.tar.gz"):
-        router_campaign._find_campaign_archive(ambiguous, "run1")
+    with pytest.raises(ValueError, match="ambiguous"):
+        router_campaign._find_campaign_archive_parts(ambiguous, "run1")
 
 
 def test_pack_campaign_deduplicates_hardlinked_checkpoints_on_extract(tmp_path):

@@ -1,0 +1,120 @@
+description: Three-seed, 62-class SD-19 dataset-replay comparison on an isolated
+  validation split. Advance after the feasibility screen passes.
+evidence_tier: exploratory
+allow_unresolved_record: true
+repetitions: 3
+seed:
+  base: 100
+  strategy: sequential
+claims_file: config/paper/claims.yaml
+mlflow:
+  experiment_name: sd19_dataset_replay_full
+  run_name_prefix: sd19_dataset_replay_full
+runs:
+- name: ndl_dataset_oracle
+  description: Grow the published SD-19 digit autoencoder with dataset replay.
+  overrides:
+  - data=sd19
+  - experiment=sd19_incremental
+  - experiment.base_classes=[0,1,2,3,4,5,6,7,8,9]
+  - data.offline_resize=false
+  - data.resize_progress_bar=false
+  - data.num_workers=4
+  - data.batch_size=128
+  - model.hidden_sizes=[1000,500,250,50]
+  - model.activation=sigmoid
+  - model.activation_latent=identity
+  - training.base_lr=0.001
+  - training.pretrain_mode=stacked_denoising
+  - training.denoising_dropout=0.1
+  - training.denoising_std=0.0
+  - training.pretrain_finetune_epochs=0
+  - training.incremental_epochs=3
+  - neurogenesis.thresholds=null
+  - neurogenesis.objective_mode=paper_level_ae
+  - neurogenesis.next_layer_optimization=paper_columns
+  - neurogenesis.early_stop=null
+  - neurogenesis.shape_pressure_mode=none
+  - neurogenesis.max_outlier_fraction=0.1
+  - neurogenesis.unresolved_outlier_action=record
+  - neurogenesis.plasticity_epochs=3
+  - neurogenesis.stability_epochs=11
+  - neurogenesis.next_layer_epochs=3
+  - neurogenesis.plasticity_decoder_lr_ratio=0.01
+  - neurogenesis.stability_lr_ratio=0.01
+  - neurogenesis.next_layer_lr_ratio=0.01
+  - neurogenesis.stability_replay_mode=paper
+  - neurogenesis.stability_replay_per_class_ratio=1.0
+  - neurogenesis.stability_schedule=mixed
+  - neurogenesis.max_nodes=[100,100,100,20]
+  - neurogenesis.max_nodes_scope=global
+  - neurogenesis.growth_mode=proportional
+  - neurogenesis.factor_new_nodes=0.01
+  - neurogenesis.max_nodes_per_class=null
+  - neurogenesis.max_nodes_stream=null
+  - replay.enabled=true
+  - replay.mode=dataset
+  - replay.sampling_mode=paper
+  - replay.per_class_batch_ratio=1.0
+  - logging.mlflow.enabled=false
+  - data.test_during_training=false
+  - training.weight_decay=0.0
+  - neurogenesis.global_coupling.enabled=false
+  - data.default_per_class_limit_train=null
+  - data.default_per_class_limit_val=null
+  - training.pretrain_epochs=50
+  - experiment.regime=ndl_ir
+- name: cl_dataset_oracle
+  description: Fixed endpoint capacity and the same dataset replay policy.
+  control_size_from: ndl_dataset_oracle
+  overrides:
+  - data=sd19
+  - experiment=sd19_incremental
+  - experiment.base_classes=[0,1,2,3,4,5,6,7,8,9]
+  - data.offline_resize=false
+  - data.resize_progress_bar=false
+  - data.num_workers=4
+  - data.batch_size=128
+  - model.hidden_sizes=[1000,500,250,50]
+  - model.activation=sigmoid
+  - model.activation_latent=identity
+  - training.base_lr=0.001
+  - training.pretrain_mode=stacked_denoising
+  - training.denoising_dropout=0.1
+  - training.denoising_std=0.0
+  - training.pretrain_finetune_epochs=0
+  - training.incremental_epochs=3
+  - neurogenesis.thresholds=null
+  - neurogenesis.objective_mode=paper_level_ae
+  - neurogenesis.next_layer_optimization=paper_columns
+  - neurogenesis.early_stop=null
+  - neurogenesis.shape_pressure_mode=none
+  - neurogenesis.max_outlier_fraction=0.1
+  - neurogenesis.unresolved_outlier_action=record
+  - neurogenesis.plasticity_epochs=3
+  - neurogenesis.stability_epochs=11
+  - neurogenesis.next_layer_epochs=3
+  - neurogenesis.plasticity_decoder_lr_ratio=0.01
+  - neurogenesis.stability_lr_ratio=0.01
+  - neurogenesis.next_layer_lr_ratio=0.01
+  - neurogenesis.stability_replay_mode=paper
+  - neurogenesis.stability_replay_per_class_ratio=1.0
+  - neurogenesis.stability_schedule=mixed
+  - neurogenesis.max_nodes=[100,100,100,20]
+  - neurogenesis.max_nodes_scope=global
+  - neurogenesis.growth_mode=proportional
+  - neurogenesis.factor_new_nodes=0.01
+  - neurogenesis.max_nodes_per_class=null
+  - neurogenesis.max_nodes_stream=null
+  - replay.enabled=true
+  - replay.mode=dataset
+  - replay.sampling_mode=paper
+  - replay.per_class_batch_ratio=1.0
+  - logging.mlflow.enabled=false
+  - data.test_during_training=false
+  - training.weight_decay=0.0
+  - neurogenesis.global_coupling.enabled=false
+  - data.default_per_class_limit_train=null
+  - data.default_per_class_limit_val=null
+  - training.pretrain_epochs=50
+  - experiment.regime=cl_ir

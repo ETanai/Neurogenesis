@@ -282,14 +282,12 @@ def _instantiate_datamodule(cfg: DictConfig, model_cfg: DictConfig) -> MNISTData
 
 
 def _dataloader(dataset, *, batch_size: int, num_workers: int, shuffle: bool) -> DataLoader:
-    # Tune loader for throughput without changing behavior.
-    # - pin_memory only helps on CUDA; avoid extra overhead on CPU.
-    # - keep workers alive across epochs for speed.
-    # - small prefetch improves pipeline when workers > 0.
-    use_cuda = torch.cuda.is_available()
+    # PyTorch 2.6 retains worker handles until process exit when persistence and
+    # pinning are both enabled. Per-class evaluation creates many short-lived
+    # loaders, so keep worker reuse across passes and disable pinning for them.
     kwargs = {
         "num_workers": num_workers,
-        "pin_memory": use_cuda,
+        "pin_memory": num_workers == 0 and torch.cuda.is_available(),
     }
     if num_workers > 0:
         kwargs["persistent_workers"] = True

@@ -7,6 +7,7 @@ import sqlite3
 import tarfile
 from pathlib import Path
 
+import pytest
 from mlflow import MlflowClient
 
 from scripts import migrate_mlflow_dbs as migrate_mod
@@ -174,7 +175,7 @@ def test_cli_parsers_expose_shared_tracking_and_ui_flags(tmp_path: Path) -> None
     assert o_args.experiment_name == optuna_mod.EXPERIMENT_NAME
 
 
-def test_collect_scopes_trials_by_study_run_id_in_shared_experiment(tmp_path: Path) -> None:
+def test_collect_scopes_trials_by_study_run_id_in_shared_experiment(tmp_path: Path, monkeypatch) -> None:
     db_path = tmp_path / "shared_mlflow.db"
     art_root = tmp_path / "mlartifacts"
     tracking_uri = f"sqlite:///{db_path.as_posix()}"
@@ -219,7 +220,18 @@ def test_collect_scopes_trials_by_study_run_id_in_shared_experiment(tmp_path: Pa
             claims_path=claims_path,
             run_marker=marker,
         )
-        client.log_artifact(trial.info.run_id, str(archive), artifact_path="checkpoints/campaign")
+        if marker == "old":
+            client.log_artifact(trial.info.run_id, str(archive), artifact_path="checkpoints/campaign")
+        else:
+            monkeypatch.setattr(campaign_mod, "ARCHIVE_PART_BYTES", 256)
+
+            class TrialContext:
+                def log_checkpoint(self, path, stage):
+                    client.log_artifact(
+                        trial.info.run_id, str(path), artifact_path=f"checkpoints/{stage}"
+                    )
+
+            campaign_mod._stage_campaign_checkpoint(archive, TrialContext())
         client.set_terminated(trial.info.run_id, "FINISHED")
 
     # Test 1: Explicit study_run_id in metadata collects only 'new'.
@@ -250,6 +262,25 @@ def test_collect_scopes_trials_by_study_run_id_in_shared_experiment(tmp_path: Pa
     collected2 = campaign_mod.collect(out2, meta2, cfg_path)
     manifest2 = json.loads((collected2 / "ndl_seed_101" / "run_manifest.json").read_text())
     assert manifest2["marker"] == "old"
+
+    out_retry = tmp_path / "out_retry"
+    out_retry.mkdir()
+    retried = campaign_mod.collect(
+        out_retry, {**meta1, "retry_studies": {"101": summary_old.info.run_id}}, cfg_path
+    )
+    assert json.loads((retried / "ndl_seed_101" / "run_manifest.json").read_text())["marker"] == "old"
+
+
+def test_collect_rejects_an_incomplete_chunked_archive(tmp_path: Path) -> None:
+    client = MlflowClient(tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}")
+    exp_id = client.create_experiment("incomplete", artifact_location=str(tmp_path / "artifacts"))
+    run_id = client.create_run(exp_id).info.run_id
+    part = tmp_path / "campaign.tar.gz.part-00001-of-00002"
+    part.write_bytes(b"first part")
+    client.log_artifact(run_id, str(part), artifact_path="checkpoints/campaign")
+
+    with pytest.raises(ValueError, match="incomplete"):
+        campaign_mod._download_campaign_archive(client, run_id, tmp_path)
 
 
 def test_migrate_mlflow_dbs_merges_and_is_idempotent(tmp_path: Path) -> None:
