@@ -1,4 +1,4 @@
-"""Run fixed MNIST replication seeds through GPU Router and restore their archives."""
+"""Run fixed replication seeds through GPU Router and restore their archives."""
 
 from __future__ import annotations
 
@@ -433,9 +433,23 @@ def submit(args: argparse.Namespace) -> Path:
             "experiment": config_path.stem,
             "provider": args.provider,
         }
-        dataset = args.mnist_root.resolve()
-        if not (dataset / "MNIST" / "raw").is_dir():
-            raise FileNotFoundError(f"MNIST cache is missing from {dataset}")
+        dataset = getattr(args, "dataset", "mnist")
+        if dataset == "mnist":
+            dataset_root = args.mnist_root.resolve()
+            if not (dataset_root / "MNIST" / "raw").is_dir():
+                raise FileNotFoundError(f"MNIST cache is missing from {dataset_root}")
+            dataset_env = {"MNIST_DATA_DIR": f".data/{dataset_root.name}" if cloud else str(dataset_root)}
+            data_spec = DataSpec(upload_paths=[str(dataset_root)]) if cloud else DataSpec()
+        else:
+            if any("data=sd19" not in run.overrides for run in spec.runs):
+                raise ValueError("Every SD-19 campaign run must select data=sd19")
+            # Cloud workers fetch the official SD-19 archive directly through the data module.
+            dataset_root = Path("data/SD19/by_class") if cloud else args.sd19_root.resolve()
+            dataset_env = {
+                "SD19_DATA_DIR": str(dataset_root),
+                "SD19_DOWNLOAD_DIR": str(dataset_root.parent),
+            }
+            data_spec = DataSpec()
         provider = (
             VastAIProvider(ssh_key_path=str(args.ssh_key.expanduser()))
             if cloud
@@ -456,7 +470,7 @@ def submit(args: argparse.Namespace) -> Path:
             sync_code=str(source) if cloud else None,
             deps="pyproject.toml" if cloud else None,
             env_vars={
-                "MNIST_DATA_DIR": f".data/{dataset.name}" if cloud else str(dataset),
+                **dataset_env,
                 "OMP_NUM_THREADS": str(args.cpu_threads),
                 "MKL_NUM_THREADS": str(args.cpu_threads),
             },
@@ -465,7 +479,7 @@ def submit(args: argparse.Namespace) -> Path:
             provider=provider,
             resources=resources,
             env=env,
-            data=DataSpec(upload_paths=[str(dataset)]) if cloud else DataSpec(),
+            data=data_spec,
             safety=SafetySpec(
                 max_budget_usd=args.max_budget,
                 max_runtime_minutes=args.minutes,
@@ -521,7 +535,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--provider", choices=("local", "vastai"), default="local")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--seeds", type=int, nargs="+", help="Run a subset of the frozen seed list")
+    parser.add_argument("--dataset", choices=("mnist", "sd19"), default="mnist")
     parser.add_argument("--mnist-root", type=Path, default=REPO_ROOT / "data" / "MNIST")
+    parser.add_argument("--sd19-root", type=Path, default=REPO_ROOT / "data" / "SD19" / "by_class")
     parser.add_argument("--cpu-threads", type=int, default=2)
     parser.add_argument("--ssh-key", type=Path, default=Path("~/.ssh/vastai_ed25519"))
     parser.add_argument("--max-dph", type=float, default=0.40)
