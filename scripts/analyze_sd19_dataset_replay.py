@@ -14,15 +14,49 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
-from scripts.analyze_replication_campaign import _class_history
-from scripts.render_mnist_paper_parity import COLORS, curve, load_model, read_csv, save, write_csv
-from scripts.run_experiments import _get_class_dataset, _instantiate_datamodule
+from scripts.analyze_replication_campaign import _class_history, _read_csv, _write_csv
+from scripts.run_experiments import _build_model, _get_class_dataset, _instantiate_datamodule
 from scripts.run_gpu_router_campaign import _validation_metrics
 from scripts.run_sd19_comparison import evaluate_gate
-from utils.replication_artifacts import restore_dataset_location
+from utils.replication_artifacts import restore_dataset_location, sha256_file
 
 CONDITIONS = {"ndl_dataset_oracle": "ndl_dataset", "cl_dataset_oracle": "cl_dataset"}
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+COLORS = ("#2573a6", "#b14c1e", "#94711a", "#7b4795")
+
+
+def _load_base_model(run: Path, record: dict):
+    checkpoint = record["checkpoints"]
+    path = run / "checkpoints" / Path(checkpoint["paths"]["base"]).name
+    if sha256_file(path) != checkpoint["sha256"]["base"]:
+        raise ValueError(f"Checkpoint checksum mismatch in {path}")
+    device = torch.device("cpu")
+    state = torch.load(path, map_location=device, weights_only=True)
+    cfg = OmegaConf.load(run / "resolved_config.yaml")
+    sizes = state["hidden_sizes"]
+    cfg.model.hidden_sizes = sizes
+    model = _build_model(cfg, device)
+    model.load_state_dict(state["state_dict"], strict=True)
+    return model.eval(), sizes
+
+
+def _plot_curve(ax, values, labels, series, metric, output, color, *, linestyle="-"):
+    values = np.asarray(values)
+    if not np.isfinite(values).all():
+        raise ValueError(f"Non-finite {metric} in {series}")
+    averages = values.mean(axis=0)
+    deviations = values.std(axis=0, ddof=1)
+    for label, center, spread in zip(labels, averages, deviations):
+        output.append({
+            "metric": metric, "series": series, "x": label, "n": len(values),
+            "mean": center, "sd": spread, "variance": spread**2,
+        })
+    positions = range(len(labels))
+    ax.errorbar(
+        positions, averages, yerr=deviations, marker="o", ms=3, capsize=2,
+        color=color, label=series, linestyle=linestyle,
+    )
+    ax.set_xticks(positions, labels)
 
 
 @torch.inference_mode()
@@ -82,7 +116,7 @@ def analyze(archive: Path) -> dict:
             by_condition[condition].append(
                 [final[f"validation/learned/class_{digit}/mse"] for digit in order]
             )
-            model, base_sizes = load_model(run, "base")
+            model, base_sizes = _load_base_model(run, record)
             errors = []
             for batch in inputs:
                 predictions = model.forward_partial(batch, len(base_sizes) - 1)
@@ -95,7 +129,7 @@ def analyze(archive: Path) -> dict:
             })
             pair[condition] = record
             if label == "ndl_dataset":
-                growth = read_csv(run / "growth_trajectory.csv")
+                growth = _read_csv(run / "growth_trajectory.csv")
                 sizes = {}
                 for row in growth:
                     sizes[int(row["class_id"]), int(row["depth"])] = int(row["width_after"])
@@ -116,29 +150,30 @@ def analyze(archive: Path) -> dict:
         raise ValueError("SD-19 pairs differ in split or source, or have invalid errors.")
 
     gate = evaluate_gate(rows)
-    write_csv(output / "validation_pairs.csv", rows)
+    _write_csv(output / "validation_pairs.csv", rows)
     (output / "gate.json").write_text(json.dumps(gate, indent=2) + "\n")
     fig, axes = plt.subplots(3, 1, figsize=(10, 9), layout="constrained")
     stats = []
     for (condition, values), color in zip(by_condition.items(), COLORS):
         label = "Neurogenesis + dataset replay" if condition.startswith("ndl") else "Fixed + dataset replay"
         labels = [ALPHABET[i] for i in order]
-        curve(axes[0], values, labels, f"{label}, final", "final_mse", stats, color)
-        curve(axes[0], baseline[condition], labels, f"{label}, base", "base_mse", stats, color, linestyle="--")
+        _plot_curve(axes[0], values, labels, f"{label}, final", "final_mse", stats, color)
+        _plot_curve(axes[0], baseline[condition], labels, f"{label}, base", "base_mse", stats, color, linestyle="--")
     axes[0].set(ylabel="Validation MSE", xlabel="Character")
     letters = [ALPHABET[i] for i in ndl["incremental_classes"]]
     for level, color in enumerate(COLORS):
         sizes = np.asarray(widths)[:, level, :]
         label = f"Level {level + 1}"
-        curve(axes[1], sizes, ["Base", *letters], label, "width", stats, color)
-        curve(axes[2], np.diff(sizes, axis=1), letters, label, "neurons_added", stats, color)
+        _plot_curve(axes[1], sizes, ["Base", *letters], label, "width", stats, color)
+        _plot_curve(axes[2], np.diff(sizes, axis=1), letters, label, "neurons_added", stats, color)
     axes[1].set(ylabel="Neurons", xlabel="Character just learned")
     axes[2].set(ylabel="Neurons added", xlabel="Character just learned")
     for ax in axes:
         ax.legend(frameon=False)
     fig.suptitle(f"SD-19 dataset-replay feasibility screen · Mean ± seed SD · n={len(seeds)}")
-    save(fig, output, "sd19-validation-and-growth")
-    write_csv(output / "figure_statistics.csv", stats)
+    fig.savefig(output / "sd19-validation-and-growth.png", dpi=175, bbox_inches="tight")
+    plt.close(fig)
+    _write_csv(output / "figure_statistics.csv", stats)
     return gate
 
 
