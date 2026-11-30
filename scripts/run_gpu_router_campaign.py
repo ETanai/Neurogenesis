@@ -7,6 +7,7 @@ import csv
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,8 @@ DEFAULT_MLFLOW_DB = (REPO_ROOT / "mlflow.db").resolve()
 DEFAULT_MLFLOW_ARTIFACT_ROOT = (REPO_ROOT / "mlartifacts").resolve()
 ARCHIVE_NAME = "campaign.tar.gz"
 CHECKPOINT_ARTIFACT = f"checkpoints/campaign/{ARCHIVE_NAME}"
+ARCHIVE_PART_BYTES = 16 * 1024 * 1024
+ARCHIVE_PART_PATTERN = re.compile(rf"{re.escape(ARCHIVE_NAME)}\.part-(\d+)-of-(\d+)$")
 
 
 def resolve_mlflow_config(
@@ -125,6 +128,19 @@ def _pack_campaign(campaign: Path, archive_path: Path) -> None:
             archive.add(path, arcname=path.name)
 
 
+def _stage_campaign_checkpoint(archive: Path, ctx: TrialContext) -> None:
+    # GPU Router bounds each SCP transfer to two minutes.
+    num_parts = (archive.stat().st_size + ARCHIVE_PART_BYTES - 1) // ARCHIVE_PART_BYTES
+    if num_parts <= 1:
+        ctx.log_checkpoint(archive, stage="campaign")
+        return
+    with archive.open("rb") as source:
+        for index in range(1, num_parts + 1):
+            part = archive.with_name(f"{archive.name}.part-{index:05d}-of-{num_parts:05d}")
+            part.write_bytes(source.read(ARCHIVE_PART_BYTES))
+            ctx.log_checkpoint(part, stage="campaign")
+
+
 def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> float:
     """GPU Router objective. Keep each adaptive model and its fixed controls together."""
     del shared_state
@@ -186,7 +202,7 @@ def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> 
             raise
 
         _pack_campaign(campaign, archive)
-        ctx.log_checkpoint(archive, stage="campaign")
+        _stage_campaign_checkpoint(archive, ctx)
     return mean(scores)
 
 
@@ -237,23 +253,43 @@ def _verify_shard(
     return run_manifests
 
 
-def _find_campaign_archive(client: Any, run_id: str) -> str:
+def _find_campaign_archive_parts(client: Any, run_id: str) -> list[str]:
     """Resolve the staged campaign archive path under ``checkpoints/campaign``."""
     stage_path = CHECKPOINT_ARTIFACT.rsplit("/", 1)[0]
-    matches = [
-        item.path
-        for item in client.list_artifacts(run_id, path=stage_path)
-        if not getattr(item, "is_dir", False)
-        and (
-            item.path.rsplit("/", 1)[-1] == ARCHIVE_NAME
-            or item.path.rsplit("/", 1)[-1].endswith(f"_{ARCHIVE_NAME}")
-        )
-    ]
-    if len(matches) != 1:
-        raise ValueError(
-            f"Expected one {ARCHIVE_NAME} under {stage_path} for run {run_id}, found {matches}"
-        )
-    return matches[0]
+    archives = []
+    parts = []
+    for item in client.list_artifacts(run_id, path=stage_path):
+        if item.is_dir:
+            continue
+        name = Path(item.path).name
+        if name == ARCHIVE_NAME or name.endswith(f"_{ARCHIVE_NAME}"):
+            archives.append(item.path)
+        elif match := ARCHIVE_PART_PATTERN.search(name):
+            parts.append((int(match[1]), int(match[2]), item.path))
+    if len(archives) == 1 and not parts:
+        return archives
+
+    parts.sort()
+    if archives or not parts or any(
+        (index, total) != (expected, len(parts))
+        for expected, (index, total, _) in enumerate(parts, start=1)
+    ):
+        raise ValueError(f"Missing, incomplete, or ambiguous campaign archive for run {run_id}")
+    return [path for _, _, path in parts]
+
+
+def _download_campaign_archive(client: Any, run_id: str, destination: Path) -> Path:
+    parts = _find_campaign_archive_parts(client, run_id)
+    if len(parts) == 1:
+        return Path(client.download_artifacts(run_id, parts[0], dst_path=str(destination)))
+    combined = destination / ARCHIVE_NAME
+    with combined.open("wb") as buffer:
+        for artifact_path in parts:
+            part = Path(client.download_artifacts(run_id, artifact_path, dst_path=str(destination)))
+            with part.open("rb") as source:
+                shutil.copyfileobj(source, buffer)
+            part.unlink()
+    return combined
 
 
 def _resolve_study_run_id(output: Path, metadata: Mapping[str, Any]) -> str | None:
@@ -277,17 +313,26 @@ def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Pat
     if experiment is None:
         raise ValueError(f"Missing MLflow experiment {metadata['experiment']}")
     study_run_id = _resolve_study_run_id(output, metadata)
+    retry_studies = {
+        int(seed): str(study) for seed, study in metadata.get("retry_studies", {}).items()
+    }
+    if not retry_studies.keys() <= set(metadata["seeds"]):
+        raise ValueError("Retry studies must correspond to seeds in the campaign")
     completed: dict[int, str] = {}
     for run in client.search_runs([experiment.experiment_id], max_results=1000):
         if run.data.tags.get("gpu_router.role") != "trial" or run.info.status != "FINISHED":
             continue
-        if study_run_id is not None:
+        seed_param = run.data.params.get("seed")
+        if seed_param is None:
+            continue
+        seed = int(seed_param)
+        expected_study = retry_studies.get(seed, study_run_id)
+        if expected_study is not None:
             run_study_id = run.data.tags.get("gpu_router.study_run_id") or run.data.tags.get(
                 "mlflow.parentRunId"
             )
-            if run_study_id != study_run_id:
+            if run_study_id != expected_study:
                 continue
-        seed = int(run.data.params["seed"])
         if seed in completed:
             raise ValueError(f"Multiple completed GPU Router trials for seed {seed}")
         completed[seed] = run.info.run_id
@@ -305,10 +350,7 @@ def collect(output: Path, metadata: Mapping[str, Any], config_path: Path) -> Pat
         for seed in metadata["seeds"]:
             download = scratch / "download"
             download.mkdir(exist_ok=True)
-            archive_artifact = _find_campaign_archive(client, completed[seed])
-            archive_path = client.download_artifacts(
-                completed[seed], archive_artifact, dst_path=str(download)
-            )
+            archive_path = _download_campaign_archive(client, completed[seed], download)
             shard = scratch / f"seed_{seed}"
             shard.mkdir()
             with tarfile.open(archive_path) as archive:
@@ -487,6 +529,7 @@ def submit(args: argparse.Namespace) -> Path:
             ),
             max_workers=workers,
             top_k_checkpoints=len(seeds),
+            snapshot_drain_timeout=900.0,
             mlflow_experiment=metadata["experiment"],
             mlflow_unique_experiment=False,
             mlflow_tracking_uri=tracking_uri,
