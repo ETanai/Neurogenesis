@@ -18,6 +18,10 @@ from tqdm import tqdm
 DEFAULT_SD19_URL = "https://s3.amazonaws.com/nist-srd/SD19/by_class.zip"
 
 
+def _invert_pixels(image):
+    return 1.0 - image
+
+
 class SD19ImageFolder(ImageFolder):
     def __init__(self, root, transform=None):
         super().__init__(root, transform=transform)
@@ -483,7 +487,7 @@ class SD19DataModule(pl.LightningDataModule):
             tfms.append(transforms.Resize((self.hparams.image_size, self.hparams.image_size)))
         tfms.append(transforms.ToTensor())
         if self._invert_colors:
-            tfms.append(transforms.Lambda(lambda x: 1.0 - x))
+            tfms.append(transforms.Lambda(_invert_pixels))
         return transforms.Compose(tfms)
 
     def _cache_path(self) -> Path:

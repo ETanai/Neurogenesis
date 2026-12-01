@@ -3,7 +3,6 @@
 import argparse
 import csv
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,7 +27,7 @@ SEED = 100
 
 
 def benchmark(data_dir, output, device, *, modes=MODES, pretrain_epochs=20,
-              class_epochs=2, train_limit=2048, val_limit=256, report=None):
+              class_epochs=2, train_limit=2048, val_limit=256, workers=WORKERS, report=None):
     if pretrain_epochs <= 0 or pretrain_epochs % len(WIDTHS):
         raise ValueError("Total pretraining epochs must be a positive multiple of four.")
     if min(class_epochs, train_limit, val_limit) <= 0:
@@ -37,6 +36,8 @@ def benchmark(data_dir, output, device, *, modes=MODES, pretrain_epochs=20,
     if "vram" in modes and device.type != "cuda":
         raise ValueError("The VRAM condition requires CUDA.")
     if device.type == "cuda":
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.set_device(device)
     output.mkdir(parents=True, exist_ok=True)
 
@@ -44,7 +45,7 @@ def benchmark(data_dir, output, device, *, modes=MODES, pretrain_epochs=20,
     dm = SD19DataModule(
         data_dir=str(data_dir), image_size=28, offline_resize=False, invert_colors=True,
         split_seed=20260819, test_during_training=False, batch_size=BATCH_SIZE,
-        num_workers=WORKERS, default_per_class_limit_train=train_limit,
+        num_workers=workers, default_per_class_limit_train=train_limit,
         default_per_class_limit_val=val_limit,
     )
     dm.setup()
@@ -62,7 +63,7 @@ def benchmark(data_dir, output, device, *, modes=MODES, pretrain_epochs=20,
         "incoming_train_samples": dict(zip(INCOMING, map(len, datasets[2:]))),
         "split_sha256": manifest["split_sha256"], "widths": WIDTHS,
         "pretraining_epochs": pretrain_epochs, "epochs_per_incoming_class": class_epochs,
-        "batch_size": BATCH_SIZE, "incoming_classes": INCOMING,
+        "batch_size": BATCH_SIZE, "disk_workers": workers, "incoming_classes": INCOMING,
     }, indent=2) + "\n")
 
     def synchronize():
@@ -78,13 +79,13 @@ def benchmark(data_dir, output, device, *, modes=MODES, pretrain_epochs=20,
         samples = datasets if mode == "disk" else [
             CachedSamples(
                 ds, device=device if mode == "vram" else "cpu",
-                batch_size=BATCH_SIZE, workers=WORKERS,
+                batch_size=BATCH_SIZE, workers=workers,
             ) for ds in datasets
         ]
         synchronize()
         cache_seconds = perf_counter() - start if mode != "disk" else 0.0
         loaders = [
-            batch_loader(ds, batch_size=BATCH_SIZE, workers=WORKERS, shuffle=i != 1, seed=SEED + i)
+            batch_loader(ds, batch_size=BATCH_SIZE, workers=workers, shuffle=i != 1, seed=SEED + i)
             for i, ds in enumerate(samples)
         ]
         model = NGAutoEncoder(784, list(WIDTHS), activation="sigmoid").to(device)
@@ -205,6 +206,7 @@ def main():
     parser.add_argument("--class-epochs", type=int, default=2)
     parser.add_argument("--train-limit", type=int, default=2048)
     parser.add_argument("--val-limit", type=int, default=256)
+    parser.add_argument("--workers", type=int, default=WORKERS)
     args = parser.parse_args()
     if args.cloud:
         launch_cloud(args.output.resolve())
@@ -212,7 +214,7 @@ def main():
         benchmark(
             args.data_dir, args.output, args.device, modes=args.modes,
             pretrain_epochs=args.pretrain_epochs, class_epochs=args.class_epochs,
-            train_limit=args.train_limit, val_limit=args.val_limit,
+            train_limit=args.train_limit, val_limit=args.val_limit, workers=args.workers,
         )
 
 
