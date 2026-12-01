@@ -440,6 +440,38 @@ def test_sd19_cache_preserves_batches_and_sealed_test(tmp_path, monkeypatch, inv
     assert ram.active_cache_mode == "disk"
 
 
+def test_sd19_cache_worker_startup_does_not_change_training_rng(tmp_path):
+    from data.sd19_datamodule import SD19DataModule
+    from scripts.run_experiments import _train_loader_for_classes
+
+    for label in ("0", "1"):
+        directory = tmp_path / label
+        directory.mkdir()
+        for sample in range(8):
+            _write_sd19_sample(directory / f"{sample}.png", int(label) * 8 + sample)
+    options = dict(data_dir=str(tmp_path), image_size=14, offline_resize=False,
+                   batch_size=3, num_workers=1)
+
+    def simulate(mode):
+        torch.manual_seed(100)
+        dm = SD19DataModule(**options, cache_mode=mode)
+        dm.setup()
+        loader = _train_loader_for_classes(dm, [0], shuffle=True)
+        for _ in range(3):
+            for _ in loader:
+                torch.rand(3)
+        validation = dm.get_class_dataset(0, split="val")
+        loader = _dataloader(validation, batch_size=3, num_workers=1, shuffle=False)
+        for _ in range(2):
+            list(loader)
+        loader = _train_loader_for_classes(dm, [1], shuffle=True)
+        return torch.cat([images for images, _ in loader]), torch.rand(4)
+
+    uncached = simulate("disk")
+    cached = simulate("ram")
+    assert all(torch.equal(a, b) for a, b in zip(uncached, cached, strict=True))
+
+
 def test_sd19_auto_cache_prefers_vram_and_handles_capacity_failure(monkeypatch):
     from data import sd19_datamodule as sd19
 

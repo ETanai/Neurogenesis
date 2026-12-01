@@ -48,6 +48,10 @@ def _available_ram():
             maximum = (directory / "memory.max").read_text().strip()
             if maximum != "max":
                 used = int((directory / "memory.current").read_text())
+                stats_path = directory / "memory.stat"
+                if stats_path.is_file():
+                    stats = dict(line.split() for line in stats_path.read_text().splitlines())
+                    used = max(0, used - int(stats.get("inactive_file", 0)))
                 limits.append(max(0, int(maximum) - used))
     except OSError:
         pass
@@ -56,6 +60,11 @@ def _available_ram():
 
 def _invert_pixels(image):
     return 1.0 - image
+
+
+def sd19_worker_generator():
+    # Worker startup cadence differs between disk and cached loaders.
+    return torch.Generator().manual_seed(torch.initial_seed())
 
 
 class SD19ImageFolder(ImageFolder):
@@ -392,6 +401,7 @@ class SD19DataModule(pl.LightningDataModule):
             num_workers=workers,
             pin_memory=pin_memory,
             persistent_workers=workers > 0,
+            generator=sd19_worker_generator(),
         )
         self._val_loader = DataLoader(
             self._val_view,
@@ -400,6 +410,7 @@ class SD19DataModule(pl.LightningDataModule):
             num_workers=workers,
             pin_memory=pin_memory,
             persistent_workers=workers > 0,
+            generator=sd19_worker_generator(),
         )
         self._test_loader = DataLoader(
             test_view,
@@ -408,6 +419,7 @@ class SD19DataModule(pl.LightningDataModule):
             num_workers=self.hparams.num_workers,
             pin_memory=True,
             persistent_workers=self.hparams.num_workers > 0,
+            generator=sd19_worker_generator(),
         )
 
     def _cache_view(self, train_indices, val_indices):
@@ -815,6 +827,8 @@ class SD19DataModule(pl.LightningDataModule):
 class _TransformedView(torch.utils.data.Dataset):
     """Shares the same samples list; only changes the transform used at __getitem__ time."""
 
+    worker_generator = staticmethod(sd19_worker_generator)
+
     def __init__(self, base: SD19ImageFolder, transform):
         self.base = base
         self.transform = transform
@@ -832,6 +846,8 @@ class _TransformedView(torch.utils.data.Dataset):
 
 class _CachedView(torch.utils.data.Dataset):
     """Expose original sample indices while storing only train/validation pixels."""
+
+    worker_generator = staticmethod(sd19_worker_generator)
 
     def __init__(self, cache, indices, size, invert):
         self.cache = cache

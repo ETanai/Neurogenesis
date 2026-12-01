@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import tqdm
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import ConcatDataset, DataLoader, Subset, TensorDataset
+from torch.utils.data import ConcatDataset, DataLoader, RandomSampler, Subset, TensorDataset
 from tqdm import tqdm
 
 from data.mnist_datamodule import MNISTDataModule
@@ -300,6 +300,13 @@ def _dataloader(dataset, *, batch_size: int, num_workers: int, shuffle: bool) ->
         "pin_memory": num_workers == 0 and torch.cuda.is_available()
         and (cache_device is None or cache_device.type == "cpu"),
     }
+    worker_generator = getattr(base, "worker_generator", None)
+    if worker_generator is not None:
+        kwargs["generator"] = worker_generator()
+        if shuffle:
+            # Keep sample shuffling on the training RNG and seed workers separately.
+            kwargs["sampler"] = RandomSampler(dataset)
+            shuffle = False
     if num_workers > 0:
         kwargs["persistent_workers"] = True
         kwargs["prefetch_factor"] = 2
