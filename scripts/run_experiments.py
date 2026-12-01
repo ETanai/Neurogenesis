@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import tqdm
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import ConcatDataset, DataLoader, Subset, TensorDataset
+from torch.utils.data import ConcatDataset, DataLoader, RandomSampler, Subset, TensorDataset
 from tqdm import tqdm
 
 from data.mnist_datamodule import MNISTDataModule
@@ -223,7 +223,9 @@ def _infer_image_side(model_cfg: DictConfig) -> int | None:
     return side
 
 
-def _instantiate_datamodule(cfg: DictConfig, model_cfg: DictConfig) -> MNISTDataModule:
+def _instantiate_datamodule(
+    cfg: DictConfig, model_cfg: DictConfig, *, training_device: torch.device | None = None,
+) -> MNISTDataModule:
     name = cfg.name
     if name == "mnist":
         dm = MNISTDataModule(
@@ -260,6 +262,8 @@ def _instantiate_datamodule(cfg: DictConfig, model_cfg: DictConfig) -> MNISTData
             default_per_class_limit_train=cfg.get("default_per_class_limit_train", None),
             default_per_class_limit_val=cfg.get("default_per_class_limit_val", None),
             invert_colors=cfg.get("invert_colors", False),
+            cache_mode=cfg.get("cache_mode", "disk") if training_device is not None else "disk",
+            cache_device=str(training_device or "cpu"),
         )
     elif name == "toy":
         from data.toy_datamodule import ToyDataModule  # lazy import
@@ -282,13 +286,27 @@ def _instantiate_datamodule(cfg: DictConfig, model_cfg: DictConfig) -> MNISTData
 
 
 def _dataloader(dataset, *, batch_size: int, num_workers: int, shuffle: bool) -> DataLoader:
+    base = dataset
+    while isinstance(base, Subset):
+        base = base.dataset
+    cache_device = getattr(base, "batch_cache_device", None)
+    if cache_device is not None:
+        num_workers = 0
     # PyTorch 2.6 retains worker handles until process exit when persistence and
     # pinning are both enabled. Per-class evaluation creates many short-lived
     # loaders, so keep worker reuse across passes and disable pinning for them.
     kwargs = {
         "num_workers": num_workers,
-        "pin_memory": num_workers == 0 and torch.cuda.is_available(),
+        "pin_memory": num_workers == 0 and torch.cuda.is_available()
+        and (cache_device is None or cache_device.type == "cpu"),
     }
+    worker_generator = getattr(base, "worker_generator", None)
+    if worker_generator is not None:
+        kwargs["generator"] = worker_generator()
+        if shuffle:
+            # Keep sample shuffling on the training RNG and seed workers separately.
+            kwargs["sampler"] = RandomSampler(dataset)
+            shuffle = False
     if num_workers > 0:
         kwargs["persistent_workers"] = True
         kwargs["prefetch_factor"] = 2
@@ -2615,7 +2633,7 @@ def run(cfg: DictConfig) -> None:
     if resume_payload is not None:
         training_stats.update(resume_payload.get("training_stats", {}))
 
-    dm = _instantiate_datamodule(cfg.data, cfg.model)
+    dm = _instantiate_datamodule(cfg.data, cfg.model, training_device=device)
     view_shape = _infer_view_shape(dm)
     log_cfg = getattr(cfg, "logging", {})
     default_samples = 6

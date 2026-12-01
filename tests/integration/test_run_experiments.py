@@ -366,6 +366,7 @@ def test_run_pipeline_with_sd19(tmp_path):
     cfg.data.name = "sd19"
     cfg.data.data_dir = str(root)
     cfg.data.batch_size = 2
+    cfg.data.cache_mode = "ram"
     cfg.experiment.dataset = "sd19"
     cfg.experiment.base_classes = [0]
     cfg.experiment.incremental_classes = [1]
@@ -378,6 +379,7 @@ def test_run_pipeline_with_sd19(tmp_path):
     replay = result["replay"]
     trainer = result["trainer"]
     assert trainer._class_count == 1
+    assert result["datamodule"].active_cache_mode == "ram"
     assert replay is not None
     summary = replay.describe()
     assert set(summary.keys()) == {0, 1}
@@ -395,6 +397,110 @@ def test_run_pipeline_with_sd19(tmp_path):
     assert x0.shape[0] == 1  # channel first
     assert float(x0.min()) >= 0.0 and float(x0.max()) <= 1.0
     assert y0 == 0
+
+
+@pytest.mark.parametrize("invert", [False, True])
+def test_sd19_cache_preserves_batches_and_sealed_test(tmp_path, monkeypatch, invert):
+    from data import sd19_datamodule as sd19
+
+    for label in ("0", "1"):
+        directory = tmp_path / label
+        directory.mkdir()
+        for sample in range(10):
+            _write_sd19_sample(directory / f"{sample}.png", int(label) * 10 + sample)
+    options = dict(
+        data_dir=str(tmp_path), image_size=14, offline_resize=False,
+        test_during_training=False, invert_colors=invert, batch_size=3, num_workers=0,
+    )
+    disk = sd19.SD19DataModule(**options)
+    disk.setup()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    ram = sd19.SD19DataModule(**options, cache_mode="auto")
+    ram.setup()
+    assert ram.active_cache_mode == "ram"
+    assert ram.dataset_manifest() == disk.dataset_manifest()
+    assert ram._train_view.cache.images.dtype == torch.uint8
+    assert len(ram._train_view.cache) == sum(
+        len(ram._split_indices[split]) for split in ("train", "val")
+    )
+    with pytest.raises(RuntimeError, match="disabled"):
+        ram.get_class_dataset(0, split="test")
+    for split in ("train", "val"):
+        expected = disk.get_combined_dataset([0, 1], split=split)
+        actual = ram.get_combined_dataset([0, 1], split=split)
+        for (images, labels), (cached_images, cached_labels) in zip(
+            _dataloader(expected, batch_size=3, num_workers=0, shuffle=False),
+            _dataloader(actual, batch_size=3, num_workers=4, shuffle=False),
+            strict=True,
+        ):
+            assert torch.equal(images, cached_images)
+            assert torch.equal(labels, cached_labels)
+    monkeypatch.setattr(sd19, "_available_ram", lambda: 0)
+    ram.setup()
+    assert ram.active_cache_mode == "disk"
+
+
+def test_sd19_cache_worker_startup_does_not_change_training_rng(tmp_path):
+    from data.sd19_datamodule import SD19DataModule
+    from scripts.run_experiments import _train_loader_for_classes
+
+    for label in ("0", "1"):
+        directory = tmp_path / label
+        directory.mkdir()
+        for sample in range(8):
+            _write_sd19_sample(directory / f"{sample}.png", int(label) * 8 + sample)
+    options = dict(data_dir=str(tmp_path), image_size=14, offline_resize=False,
+                   batch_size=3, num_workers=1)
+
+    def simulate(mode):
+        torch.manual_seed(100)
+        dm = SD19DataModule(**options, cache_mode=mode)
+        dm.setup()
+        loader = _train_loader_for_classes(dm, [0], shuffle=True)
+        for _ in range(3):
+            for _ in loader:
+                torch.rand(3)
+        validation = dm.get_class_dataset(0, split="val")
+        loader = _dataloader(validation, batch_size=3, num_workers=1, shuffle=False)
+        for _ in range(2):
+            list(loader)
+        loader = _train_loader_for_classes(dm, [1], shuffle=True)
+        return torch.cat([images for images, _ in loader]), torch.rand(4)
+
+    uncached = simulate("disk")
+    cached = simulate("ram")
+    assert all(torch.equal(a, b) for a, b in zip(uncached, cached, strict=True))
+
+
+def test_sd19_auto_cache_prefers_vram_and_handles_capacity_failure(monkeypatch):
+    from data import sd19_datamodule as sd19
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    dm = sd19.SD19DataModule(cache_mode="auto", cache_device="cuda:1")
+    dm.full = [None]
+    chosen_devices = []
+
+    class FakeCache:
+        def __init__(self, dataset, *, device, **kwargs):
+            chosen_devices.append(str(device))
+            self.images = type("Images", (), {"device": device})()
+
+    monkeypatch.setattr(sd19, "CachedSamples", FakeCache)
+    assert dm._cache_view([0], []).batch_cache_device == torch.device("cuda:1")
+    assert dm.active_cache_mode == "vram"
+    assert chosen_devices == ["cuda:1"]
+
+    class NoVram(FakeCache):
+        def __init__(self, dataset, *, device, **kwargs):
+            super().__init__(dataset, device=device, **kwargs)
+            if device.type == "cuda":
+                raise sd19.CacheCapacityError("Insufficient VRAM")
+
+    monkeypatch.setattr(sd19, "CachedSamples", NoVram)
+    chosen_devices.clear()
+    assert dm._cache_view([0], []).batch_cache_device == torch.device("cpu")
+    assert dm.active_cache_mode == "ram"
+    assert chosen_devices == ["cuda:1", "cpu"]
 
 
 def test_run_pipeline_with_mnist_smoke(monkeypatch, tmp_path):
