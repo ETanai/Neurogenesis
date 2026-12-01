@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import shutil
 import zipfile
 from pathlib import Path
@@ -15,7 +16,42 @@ from torchvision import transforms
 from torchvision.datasets import ImageFolder
 from tqdm import tqdm
 
+from data.cached_batch_loader import CacheCapacityError, CachedSamples
+
 DEFAULT_SD19_URL = "https://s3.amazonaws.com/nist-srd/SD19/by_class.zip"
+LOGGER = logging.getLogger(__name__)
+
+
+def _available_ram():
+    """Use reclaimable host memory and the process's cgroup limit when available."""
+    limits = []
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                limits.append(int(line.split()[1]) * 1024)
+                break
+    except OSError:
+        pass
+    cgroup_root = Path("/sys/fs/cgroup")
+    try:
+        for row in Path("/proc/self/cgroup").read_text().splitlines():
+            if row.startswith("0::"):
+                cgroup = cgroup_root / row[3:].lstrip("/")
+                break
+        else:
+            cgroup = cgroup_root
+        for directory in (cgroup, *cgroup.parents):
+            if not directory.is_relative_to(cgroup_root):
+                break
+            if not (directory / "memory.max").is_file():
+                continue
+            maximum = (directory / "memory.max").read_text().strip()
+            if maximum != "max":
+                used = int((directory / "memory.current").read_text())
+                limits.append(max(0, int(maximum) - used))
+    except OSError:
+        pass
+    return min(limits, default=None)
 
 
 def _invert_pixels(image):
@@ -112,7 +148,11 @@ class SD19DataModule(pl.LightningDataModule):
         test_split: float = 0.1,
         split_seed: Optional[int] = None,
         test_during_training: bool = True,
+        cache_mode: str = "disk",
+        cache_device: str = "cpu",
     ):
+        if cache_mode not in {"auto", "vram", "ram", "disk"}:
+            raise ValueError(f"Unknown SD-19 cache mode {cache_mode!r}.")
         if download_url is None:
             download_url = DEFAULT_SD19_URL
         if download_root is None:
@@ -333,33 +373,68 @@ class SD19DataModule(pl.LightningDataModule):
         self.test_sampler = _ListSampler(test_idx_list)
 
         # datasets WITH transforms
-        train_ds = _TransformedView(self.full, self.train_tfms)
-        val_ds = _TransformedView(self.full, self.val_tfms)
+        self._train_view = _TransformedView(self.full, self.train_tfms)
+        self._val_view = _TransformedView(self.full, self.val_tfms)
+        test_view = self._val_view
+        workers = self.hparams.num_workers
+        self.active_cache_mode = "disk"
+        cache_view = self._cache_view(train_idx_list, val_idx_list)
+        if cache_view is not None:
+            self._train_view = self._val_view = cache_view
+            workers = 0
+        pin_memory = self.active_cache_mode != "vram"
+        print(f"SD-19 data loading: {self.active_cache_mode} (requested {self.hparams.cache_mode})")
 
         self._train_loader = DataLoader(
-            train_ds,
+            self._train_view,
             batch_size=self.hparams.batch_size,
             sampler=self.train_sampler,
-            num_workers=self.hparams.num_workers,
-            pin_memory=True,
-            persistent_workers=self.hparams.num_workers > 0,
+            num_workers=workers,
+            pin_memory=pin_memory,
+            persistent_workers=workers > 0,
         )
         self._val_loader = DataLoader(
-            val_ds,
+            self._val_view,
             batch_size=self.hparams.batch_size,
             sampler=self.val_sampler,
-            num_workers=self.hparams.num_workers,
-            pin_memory=True,
-            persistent_workers=self.hparams.num_workers > 0,
+            num_workers=workers,
+            pin_memory=pin_memory,
+            persistent_workers=workers > 0,
         )
         self._test_loader = DataLoader(
-            val_ds,
+            test_view,
             batch_size=self.hparams.batch_size,
             sampler=self.test_sampler,
             num_workers=self.hparams.num_workers,
             pin_memory=True,
             persistent_workers=self.hparams.num_workers > 0,
         )
+
+    def _cache_view(self, train_indices, val_indices):
+        requested = self.hparams.cache_mode
+        modes = ("vram", "ram", "disk") if requested == "auto" else (requested,)
+        for mode in modes:
+            if mode == "disk":
+                return None
+            try:
+                device = torch.device(self.hparams.cache_device if mode == "vram" else "cpu")
+                if mode == "vram" and (device.type != "cuda" or not torch.cuda.is_available()):
+                    raise CacheCapacityError("CUDA is unavailable for SD-19 caching.")
+                indices = train_indices + val_indices
+                packed = _TransformedView(self.full, self._make_tfms(train=False, packed=True))
+                cache = CachedSamples(
+                    Subset(packed, indices), device=device, batch_size=self.hparams.batch_size,
+                    workers=self.hparams.num_workers,
+                    available_bytes=_available_ram() if mode == "ram" else None,
+                )
+                view = _CachedView(cache, indices, len(self.full), self._invert_colors)
+            except (CacheCapacityError, MemoryError) as error:
+                if requested != "auto":
+                    raise
+                LOGGER.warning("Skipping SD-19 %s cache: %s", mode, error)
+                continue
+            self.active_cache_mode = mode
+            return view
 
     def dataset_manifest(self) -> Dict[str, object]:
         def _hash(idxs: Sequence[int]) -> str:
@@ -452,8 +527,7 @@ class SD19DataModule(pl.LightningDataModule):
         )
         if use_val_transforms is None:
             use_val_transforms = split != "train"
-        transform = self.val_tfms if use_val_transforms else self.train_tfms
-        return Subset(_TransformedView(self.full, transform), lst)
+        return Subset(self._view(split, use_val_transforms), lst)
 
     def get_combined_dataset(
         self,
@@ -476,15 +550,23 @@ class SD19DataModule(pl.LightningDataModule):
         )
         if use_val_transforms is None:
             use_val_transforms = split != "train"
-        transform = self.val_tfms if use_val_transforms else self.train_tfms
-        return Subset(_TransformedView(self.full, transform), idxs)
+        return Subset(self._view(split, use_val_transforms), idxs)
+
+    def _view(self, split, use_val_transforms):
+        if split not in {"train", "val"}:
+            transform = self.val_tfms if use_val_transforms else self.train_tfms
+            return _TransformedView(self.full, transform)
+        return self._val_view if use_val_transforms else self._train_view
 
     # ---------- transforms ----------
 
-    def _make_tfms(self, train: bool):
+    def _make_tfms(self, train: bool, *, packed: bool = False):
         tfms = []
         if self.hparams.image_size is not None and not self._offline_resize_done:
             tfms.append(transforms.Resize((self.hparams.image_size, self.hparams.image_size)))
+        if packed:
+            tfms.append(transforms.PILToTensor())
+            return transforms.Compose(tfms)
         tfms.append(transforms.ToTensor())
         if self._invert_colors:
             tfms.append(transforms.Lambda(_invert_pixels))
@@ -643,10 +725,10 @@ class SD19DataModule(pl.LightningDataModule):
 
         # choose dataset view based on split
         if split == "train":
-            ds = _TransformedView(self.full, self.train_tfms)
+            ds = self._train_view
             allowed = self._split_index_sets["train"]
         else:
-            ds = _TransformedView(self.full, self.val_tfms)
+            ds = self._val_view
             allowed = self._split_index_sets["val"]
 
         targets = torch.tensor(self.full.targets, dtype=torch.long)
@@ -746,3 +828,36 @@ class _TransformedView(torch.utils.data.Dataset):
         if self.transform:
             img = self.transform(img)
         return img, label
+
+
+class _CachedView(torch.utils.data.Dataset):
+    """Expose original sample indices while storing only train/validation pixels."""
+
+    def __init__(self, cache, indices, size, invert):
+        self.cache = cache
+        self.batch_cache_device = cache.images.device
+        self.rows = torch.full((size,), -1, dtype=torch.long)
+        self.rows[torch.tensor(indices)] = torch.arange(len(indices))
+        self.invert = invert
+        self.dtype = torch.get_default_dtype()
+
+    def __len__(self):
+        return len(self.rows)
+
+    def _pixels(self, images):
+        images = images.to(self.dtype).div_(255)
+        return _invert_pixels(images) if self.invert else images
+
+    def __getitem__(self, index):
+        row = int(self.rows[index])
+        if row < 0:
+            raise IndexError("SD-19 sample is outside the train/validation cache.")
+        image, label = self.cache[row]
+        return self._pixels(image), int(label)
+
+    def __getitems__(self, indices):
+        rows = self.rows[indices]
+        if (rows < 0).any():
+            raise IndexError("SD-19 sample is outside the train/validation cache.")
+        images, labels = self.cache[rows]
+        return list(zip(self._pixels(images), labels.tolist(), strict=True))

@@ -2,6 +2,7 @@
 name: sd19                               # dataset key; valid choices: mnist, sd19, toy.
 batch_size: 128                               # dataset is larger, so use smaller batches
 num_workers: 0                               # adjust upward if dataloader stalls
+cache_mode: ram                             # ram, vram, disk, or auto (vram -> ram -> disk)
 data_dir: ${oc.env:SD19_DATA_DIR,./data/SD19/by_class}  # expected root of the by_class folders
 download: true                               # automatically download if missing
 download_url: https://s3.amazonaws.com/nist-srd/SD19/by_class.zip
