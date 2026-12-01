@@ -133,7 +133,7 @@ def benchmark(data_dir, output, device, *, modes=MODES, pretrain_epochs=20,
 
 
 def train_trial(params, ctx, shared_state):
-    del params, shared_state
+    del shared_state
     with tempfile.TemporaryDirectory(dir=ctx.staging_dir) as temp:
         output = Path(temp)
 
@@ -143,13 +143,13 @@ def train_trial(params, ctx, shared_state):
                 if key != "mode" and value is not None
             })
 
-        rows = benchmark(Path("data/SD19/by_class"), output, ctx.device, report=report)
+        rows = benchmark(Path("data/SD19/by_class"), output, ctx.device, report=report, **params)
         for path in output.iterdir():
             ctx.log_artifact(path, artifact_path="loader_benchmark")
     return rows[-1]["total_seconds"]
 
 
-def launch_cloud(output):
+def launch_cloud(output, options):
     import optuna
     from gpu_router import ClusterPool, EnvSpec, ResourceSpec, SafetySpec, VastAIProvider
     from mlflow import MlflowClient
@@ -157,6 +157,7 @@ def launch_cloud(output):
 
     output.mkdir(parents=True, exist_ok=False)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    (output / "source_commit.txt").write_text(revision + "\n")
     uri, artifacts = resolve_mlflow_config()
     name = "sd19_loader_benchmark"
     with tempfile.TemporaryDirectory() as temp:
@@ -181,7 +182,9 @@ def launch_cloud(output):
             state_db_path=output / "router_state.db",
         )
         study = optuna.create_study(study_name=name, direction="minimize")
-        summary = pool.optimize(study, "scripts.benchmark_sd19_loader:train_trial", 1)
+        summary = pool.optimize(
+            study, "scripts.benchmark_sd19_loader:train_trial", 1, lambda trial: options,
+        )
         (output / "router_summary.json").write_text(summary.model_dump_json(indent=2) + "\n")
     client = MlflowClient(tracking_uri=uri)
     parent = client.get_run(summary.summary_run_id)
@@ -208,14 +211,19 @@ def main():
     parser.add_argument("--val-limit", type=int, default=256)
     parser.add_argument("--workers", type=int, default=WORKERS)
     args = parser.parse_args()
+    if args.pretrain_epochs <= 0 or args.pretrain_epochs % len(WIDTHS):
+        parser.error("--pretrain-epochs must be a positive multiple of four.")
+    if min(args.class_epochs, args.train_limit, args.val_limit) <= 0 or args.workers < 0:
+        parser.error("Epochs and sample limits must be positive, and workers cannot be negative.")
+    options = {
+        "modes": list(args.modes), "pretrain_epochs": args.pretrain_epochs,
+        "class_epochs": args.class_epochs, "train_limit": args.train_limit,
+        "val_limit": args.val_limit, "workers": args.workers,
+    }
     if args.cloud:
-        launch_cloud(args.output.resolve())
+        launch_cloud(args.output.resolve(), options)
     else:
-        benchmark(
-            args.data_dir, args.output, args.device, modes=args.modes,
-            pretrain_epochs=args.pretrain_epochs, class_epochs=args.class_epochs,
-            train_limit=args.train_limit, val_limit=args.val_limit, workers=args.workers,
-        )
+        benchmark(args.data_dir, args.output, args.device, **options)
 
 
 if __name__ == "__main__":
