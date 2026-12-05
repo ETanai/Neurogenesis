@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -42,6 +43,14 @@ ARCHIVE_NAME = "campaign.tar.gz"
 CHECKPOINT_ARTIFACT = f"checkpoints/campaign/{ARCHIVE_NAME}"
 ARCHIVE_PART_BYTES = 16 * 1024 * 1024
 ARCHIVE_PART_PATTERN = re.compile(rf"{re.escape(ARCHIVE_NAME)}\.part-(\d+)-of-(\d+)$")
+LOSS_PREFIXES = ("pretrain/", "incremental/", "plasticity/", "stability/", "next_layer/", "coupling/")
+LIVE_METRICS = {
+    "architecture/parameter_count",
+    "metrics/val_foreground_mse",
+    "validation/macro_mse",
+    "timing/pretrain_epoch_sec",
+    "timing/learn_class_sec",
+}
 
 
 def resolve_mlflow_config(
@@ -166,6 +175,23 @@ def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> 
         campaign.mkdir()
         scores: list[float] = []
 
+        def report_live_metrics(condition: str, metrics: dict, step: int | None) -> None:
+            if step is None:
+                return
+            live = {
+                f"{condition}/live/{name}": float(value)
+                for name, value in metrics.items()
+                if (
+                    (name.startswith(LOSS_PREFIXES) and name.endswith("loss"))
+                    or name.startswith(("metrics/val_mean_level_", "architecture/width_"))
+                    or name in LIVE_METRICS
+                )
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+            }
+            if live:
+                ctx.report(step=step, metrics=live)
+
         def report_run(run_dir: Path, manifest: Mapping[str, Any]) -> None:
             condition = manifest["condition"]
             by_step = _validation_metrics(run_dir, manifest)
@@ -194,6 +220,7 @@ def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> 
                 selected_seed=params["seed"],
                 device=ctx.device,
                 on_run_completed=report_run,
+                on_metrics=report_live_metrics,
                 source_git=source_git,
             )
         except Exception:

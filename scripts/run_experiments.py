@@ -13,7 +13,8 @@ import random
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from statistics import mean
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 import hydra
 import numpy as np
@@ -53,12 +54,14 @@ class _MLflowLogger:
         experiment_name: str,
         run_name: str,
         metric_filter: dict | None = None,
+        on_metrics: Callable[[dict, int | None], None] | None = None,
     ) -> None:
         if mlflow is None:
             raise RuntimeError("mlflow is not installed; disable MLflow logging or install mlflow.")
         mlflow.set_tracking_uri(tracking_uri)
         mlflow.set_experiment(experiment_name)
         self._run = mlflow.start_run(run_name=run_name)
+        self._on_metrics = on_metrics
         filt = metric_filter or {}
         include_prefixes = filt.get("include_prefixes") or []
         exclude_prefixes = filt.get("exclude_prefixes") or []
@@ -94,6 +97,8 @@ class _MLflowLogger:
         return True
 
     def log_metrics(self, metrics: dict, step: int | None = None) -> None:
+        if self._on_metrics is not None:
+            self._on_metrics(metrics, step)
         filtered = {
             key: float(value)
             for key, value in metrics.items()
@@ -163,8 +168,12 @@ class _MLflowLogger:
 
 
 class _NullLogger:
+    def __init__(self, on_metrics: Callable[[dict, int | None], None] | None = None) -> None:
+        self._on_metrics = on_metrics
+
     def log_metrics(self, metrics: dict, step: int | None = None) -> None:  # noqa: D401
-        return None
+        if self._on_metrics is not None:
+            self._on_metrics(metrics, step)
 
     def log_params(self, params: dict) -> None:  # noqa: D401
         return None
@@ -2492,6 +2501,17 @@ def _evaluate(
     step: int,
     logger,
 ) -> list[dict]:
+    # Use the same learned-class count for capacity and validation in every condition.
+    logger.log_metrics(
+        {
+            "architecture/parameter_count": sum(param.numel() for param in trainer.ae.parameters()),
+            **{
+                f"architecture/width_{index}": width
+                for index, width in enumerate(trainer.ae.hidden_sizes, start=1)
+            },
+        },
+        step=step,
+    )
     subset = _get_combined_dataset(dm, classes, split="val")
     loader = _dataloader(
         subset,
@@ -2572,6 +2592,11 @@ def _evaluate(
             if idx == len(cls_mean) - 1:
                 record["foreground_mse"] = class_foreground_mse
             records.append(record)
+    class_mses = [
+        row["mean"] for row in records if row["scope"] == "class" and row["layer"] == top_level
+    ]
+    if class_mses:
+        logger.log_metrics({"validation/macro_mse": mean(class_mses)}, step=step)
     return records
 
 
@@ -2594,7 +2619,11 @@ def _resolve_regime(cfg: DictConfig) -> tuple[bool, bool]:
     return mapping[key]
 
 
-def run(cfg: DictConfig) -> None:
+def run(
+    cfg: DictConfig,
+    *,
+    on_metrics: Callable[[dict, int | None], None] | None = None,
+) -> dict:
     print(OmegaConf.to_yaml(cfg))
     t_run0 = time.perf_counter()
     _seed_everything(cfg.seed)
@@ -2653,6 +2682,7 @@ def run(cfg: DictConfig) -> None:
             experiment_name=mlflow_cfg.experiment_name,
             run_name=mlflow_cfg.run_name,
             metric_filter=mlflow_cfg.get("metric_filter"),
+            on_metrics=on_metrics,
         )
         logger.log_params(
             {
@@ -2666,7 +2696,7 @@ def run(cfg: DictConfig) -> None:
         )
         _log_config_snapshot(cfg, logger)
     else:
-        logger = _NullLogger()
+        logger = _NullLogger(on_metrics)
 
     _log_experiment_identity(logger, cfg)
 

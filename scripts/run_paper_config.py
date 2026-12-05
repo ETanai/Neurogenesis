@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 import copy
 import datetime as _dt
+from functools import partial
 import gc
 import io
 import json
@@ -520,6 +521,7 @@ def run_from_config(
     selected_seed: int | None = None,
     device: str | None = None,
     on_run_completed: Callable[[Path, Mapping[str, Any]], None] | None = None,
+    on_metrics: Callable[[str, dict, int | None], None] | None = None,
     source_git: Mapping[str, Any] | None = None,
 ) -> Path:
     raw_config_bytes = config_path.read_bytes()
@@ -943,7 +945,10 @@ def run_from_config(
                 rss_start = _current_process_rss_bytes()
                 t0 = time.perf_counter()
                 with _capture_stdio() as (out_buf, err_buf):
-                    result = run(cfg)
+                    if on_metrics is None:
+                        result = run(cfg)
+                    else:
+                        result = run(cfg, on_metrics=partial(on_metrics, run_name))
                 if control_size_from and str(control_size_from) in completed_manifests:
                     source_ds = completed_manifests[str(control_size_from)].get("dataset_manifest") or {}
                     cur_ds = result.get("dataset_manifest") or {}
