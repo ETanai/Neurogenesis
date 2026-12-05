@@ -45,6 +45,7 @@ ARCHIVE_PART_BYTES = 16 * 1024 * 1024
 ARCHIVE_PART_PATTERN = re.compile(rf"{re.escape(ARCHIVE_NAME)}\.part-(\d+)-of-(\d+)$")
 LOSS_PREFIXES = ("pretrain/", "incremental/", "plasticity/", "stability/", "next_layer/", "coupling/")
 LIVE_METRICS = {
+    "architecture/parameter_count",
     "metrics/val_foreground_mse",
     "validation/macro_mse",
     "timing/pretrain_epoch_sec",
@@ -182,7 +183,7 @@ def train_seed(params: dict[str, Any], ctx: TrialContext, shared_state: Any) -> 
                 for name, value in metrics.items()
                 if (
                     (name.startswith(LOSS_PREFIXES) and name.endswith("loss"))
-                    or name.startswith(("metrics/val_mean_level_", "global_level_"))
+                    or name.startswith(("metrics/val_mean_level_", "architecture/width_"))
                     or name in LIVE_METRICS
                 )
                 and not isinstance(value, bool)

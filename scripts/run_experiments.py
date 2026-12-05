@@ -2501,6 +2501,17 @@ def _evaluate(
     step: int,
     logger,
 ) -> list[dict]:
+    # Use the same learned-class count for capacity and validation in every condition.
+    logger.log_metrics(
+        {
+            "architecture/parameter_count": sum(param.numel() for param in trainer.ae.parameters()),
+            **{
+                f"architecture/width_{index}": width
+                for index, width in enumerate(trainer.ae.hidden_sizes, start=1)
+            },
+        },
+        step=step,
+    )
     subset = _get_combined_dataset(dm, classes, split="val")
     loader = _dataloader(
         subset,
